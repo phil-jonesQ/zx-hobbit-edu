@@ -3,7 +3,8 @@ import { GameDatabase } from '../assets/types';
 import { executeClause, describeCurrentRoom } from '../engine/actions';
 import { stepWorldTurn } from '../engine/animaction';
 import { loadGameFromStorage, saveGameToStorage } from '../engine/saveLoad';
-import { calculatePercentageComplete, isLocationLit, WorldState } from '../engine/worldState';
+import { BotSpeed, decideNextBotCommand } from '../engine/selfPlayBot';
+import { calculatePercentageComplete, formatLocationName, isLocationLit, WorldState } from '../engine/worldState';
 import { buildDrawingSteps, DrawStep, renderDrawingInstant } from '../gfx/drawingEngine';
 import {
   COLS,
@@ -21,14 +22,30 @@ export type RenderSpeed = 'slow' | 'instant';
 export type TextSpeed = 'teletype' | 'instant';
 export type ViewMode = 'auto' | 'full';
 
+export interface BotStepEvent {
+  turn: number;
+  roomId: number;
+  roomName: string;
+  goal: string;
+  command: string;
+  response: string;
+  pct: number;
+  world: WorldState;
+}
+
 interface SpectrumViewportProps {
   db: GameDatabase;
   world: WorldState;
+  worldResetKey: number;
   renderSpeed: RenderSpeed;
   textSpeed: TextSpeed;
   viewMode: ViewMode;
+  botActive: boolean;
+  botSpeed: BotSpeed;
   onWorldChange: (nextWorld: WorldState) => void;
   onResetGame: () => void;
+  onBotStep?: (ev: BotStepEvent) => void;
+  onBotFinish?: (victory: boolean, reason: string, finalWorld: WorldState) => void;
 }
 
 type ScreenPhase = 'TITLE' | 'PLAYING' | 'PAGINATING' | 'PAUSED' | 'GAME_OVER';
@@ -58,11 +75,16 @@ function wrapStringToCols(text: string, cols: number): string[] {
 export const SpectrumViewport: React.FC<SpectrumViewportProps> = ({
   db,
   world,
+  worldResetKey,
   renderSpeed,
   textSpeed,
   viewMode,
+  botActive,
+  botSpeed,
   onWorldChange,
   onResetGame,
+  onBotStep,
+  onBotFinish,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const screenRef = useRef<SpectrumScreen>(new SpectrumScreen(0x38));
@@ -98,6 +120,10 @@ export const SpectrumViewport: React.FC<SpectrumViewportProps> = ({
   const lastDrawnRoomRef = useRef<number>(-1);
   const lastDrawnLitRef = useRef<boolean>(true);
   const lastSplitActiveRef = useRef<boolean | null>(null);
+  const botFinishReportedRef = useRef<boolean>(false);
+  const botActiveRef = useRef<boolean>(botActive);
+  const onBotStepRef = useRef(onBotStep);
+  const onBotFinishRef = useRef(onBotFinish);
 
   useEffect(() => {
     worldRef.current = world;
@@ -106,6 +132,21 @@ export const SpectrumViewport: React.FC<SpectrumViewportProps> = ({
   useEffect(() => {
     viewModeRef.current = viewMode;
   }, [viewMode]);
+
+  useEffect(() => {
+    botActiveRef.current = botActive;
+    if (botActive) {
+      botFinishReportedRef.current = false;
+    }
+  }, [botActive]);
+
+  useEffect(() => {
+    onBotStepRef.current = onBotStep;
+  }, [onBotStep]);
+
+  useEffect(() => {
+    onBotFinishRef.current = onBotFinish;
+  }, [onBotFinish]);
 
   useEffect(() => {
     parserRef.current = new InglishParser(db);
@@ -452,7 +493,7 @@ export const SpectrumViewport: React.FC<SpectrumViewportProps> = ({
     startRoomPicture(worldRef.current, true);
   }, [viewMode, repaintAllTextPanes, startRoomPicture]);
 
-  // Initialize Title Screen whenever db changes
+  // Initialize Title Screen whenever db changes or game resets via worldResetKey
   useEffect(() => {
     const scr = screenRef.current;
     if (db.loadingScreenScr) {
@@ -479,14 +520,22 @@ export const SpectrumViewport: React.FC<SpectrumViewportProps> = ({
     }
     setPhaseSync('TITLE');
     lastDrawnRoomRef.current = -1;
+    lastDrawnLitRef.current = true;
     lastSplitActiveRef.current = null;
+    drawStepsRef.current = [];
+    drawIndexRef.current = 0;
     outputQueueRef.current = [];
+    isTypingOutputRef.current = false;
+    printedLinesSincePauseRef.current = 0;
+    capitaliseNextRef.current = true;
     narrativeLinesRef.current = [''];
     commandHistoryLinesRef.current = [];
     inputBufferRef.current = '';
+    lastCommandRef.current = '';
     pendingScrollRef.current = false;
+    botFinishReportedRef.current = false;
     paintCanvas();
-  }, [db, paintCanvas, setPhaseSync]);
+  }, [db, worldResetKey, paintCanvas, setPhaseSync]);
 
   // Progressive Drawing animation loop (~3.5 MHz Z80 pacing)
   useEffect(() => {
@@ -612,7 +661,7 @@ export const SpectrumViewport: React.FC<SpectrumViewportProps> = ({
   }, [formatTextToQueue, getLayout, repaintAllTextPanes, setPhaseSync, startRoomPicture]);
 
   const submitCommand = useCallback(
-    (rawCommand: string) => {
+    (rawCommand: string): string[] => {
       const ws = worldRef.current;
       const trimmed = rawCommand.trim();
       setIdleRemaining(IDLE_WAIT_SECONDS);
@@ -633,9 +682,10 @@ export const SpectrumViewport: React.FC<SpectrumViewportProps> = ({
 
       const parsed = parserRef.current.parse(cmd, 0);
       if (!parsed.ok) {
+        const errMsg = parsed.errorMessage ?? "I don't understand that.";
         renderCommandPane();
-        formatTextToQueue([parsed.errorMessage ?? "I don't understand that."]);
-        return;
+        formatTextToQueue([errMsg]);
+        return [errMsg];
       }
 
       const outLines: string[] = [];
@@ -695,6 +745,7 @@ export const SpectrumViewport: React.FC<SpectrumViewportProps> = ({
         formatTextToQueue(outLines);
       }
       onWorldChange({ ...ws });
+      return outLines;
     },
     [
       db,
@@ -707,10 +758,180 @@ export const SpectrumViewport: React.FC<SpectrumViewportProps> = ({
     ]
   );
 
-  // Idle Auto-WAIT Timer (WaitCountdown): ~18s of inactivity injects WAIT + Enter
+  // Live Self-Play Bot loop: Watch mode types like a human; Fast/Turbo run briskly
+  useEffect(() => {
+    if (!botActive) {
+      if (inputBufferRef.current.length > 0) {
+        inputBufferRef.current = '';
+        renderCommandPane();
+      }
+      return;
+    }
+
+    let timer: number | undefined;
+    let cancelled = false;
+    const isWatch = botSpeed === 'watch';
+    const stepDelayMs = botSpeed === 'turbo' ? 28 : botSpeed === 'fast' ? 145 : 620;
+    const pollWaitMs = botSpeed === 'turbo' ? 16 : 60;
+
+    let pendingCmd: { goal: string; command: string; typedLen: number; readyToSubmit: boolean } | null = null;
+    let readWaitCompleted = false;
+
+    const executeBotDecision = (goal: string, command: string) => {
+      inputBufferRef.current = '';
+      const outLines = submitCommand(command);
+      const afterWs = worldRef.current;
+      const room = afterWs.locationMap.get(afterWs.currentRoomId);
+      onBotStepRef.current?.({
+        turn: afterWs.turnCount,
+        roomId: afterWs.currentRoomId,
+        roomName: room ? formatLocationName(room) : `room ${afterWs.currentRoomId}`,
+        goal,
+        command,
+        response: outLines.join(' '),
+        pct: calculatePercentageComplete(afterWs),
+        world: afterWs,
+      });
+    };
+
+    const tickBot = () => {
+      if (cancelled || !botActiveRef.current) return;
+
+      const curPhase = phaseRef.current;
+
+      if (curPhase === 'TITLE') {
+        startGameplayFromTitle();
+        readWaitCompleted = false;
+        timer = window.setTimeout(tickBot, isWatch ? 450 : stepDelayMs);
+        return;
+      }
+
+      if (curPhase === 'PAGINATING') {
+        if (isWatch && !readWaitCompleted) {
+          readWaitCompleted = true;
+          timer = window.setTimeout(tickBot, 1050);
+          return;
+        }
+        readWaitCompleted = false;
+        resumeFromPagination();
+        timer = window.setTimeout(tickBot, isWatch ? 320 : stepDelayMs);
+        return;
+      }
+
+      if (curPhase === 'PAUSED') {
+        worldRef.current.paused = false;
+        setPhaseSync('PLAYING');
+        renderCommandPane();
+        timer = window.setTimeout(tickBot, stepDelayMs);
+        return;
+      }
+
+      const drawingBusy = isWatch && drawIndexRef.current < drawStepsRef.current.length;
+      if (isTypingOutputRef.current || outputQueueRef.current.length > 0 || drawingBusy) {
+        readWaitCompleted = false;
+        timer = window.setTimeout(tickBot, pollWaitMs);
+        return;
+      }
+
+      const ws = worldRef.current;
+      if (curPhase === 'GAME_OVER' || ws.gameOver) {
+        if (!botFinishReportedRef.current) {
+          botFinishReportedRef.current = true;
+          onBotFinishRef.current?.(
+            ws.victory,
+            ws.victory
+              ? "Quest completed: Dragon's Treasure returned to Bag End!"
+              : 'Game over before completing quest.',
+            ws
+          );
+        }
+        return;
+      }
+
+      if (isWatch) {
+        // 1. Human reading/thinking pause after output and artwork finish
+        if (!readWaitCompleted && !pendingCmd) {
+          readWaitCompleted = true;
+          const thinkPauseMs = 480 + Math.floor(Math.random() * 340);
+          timer = window.setTimeout(tickBot, thinkPauseMs);
+          return;
+        }
+
+        // 2. Pick next command using natural human phrasing
+        if (!pendingCmd) {
+          const decision = decideNextBotCommand(ws, { humanStyle: true });
+          if (decision.kind === 'stop') {
+            if (!botFinishReportedRef.current) {
+              botFinishReportedRef.current = true;
+              onBotFinishRef.current?.(decision.victory, decision.reason, ws);
+            }
+            return;
+          }
+          pendingCmd = {
+            goal: decision.goal,
+            command: decision.command,
+            typedLen: 0,
+            readyToSubmit: false,
+          };
+          timer = window.setTimeout(tickBot, 90);
+          return;
+        }
+
+        // 3. Type one character at a time onto the > prompt
+        if (pendingCmd.typedLen < pendingCmd.command.length) {
+          pendingCmd.typedLen++;
+          const nextChar = pendingCmd.command[pendingCmd.typedLen - 1];
+          inputBufferRef.current = pendingCmd.command.slice(0, pendingCmd.typedLen);
+          renderCommandPane();
+
+          const baseCharMs = nextChar === ' ' || nextChar === '"' ? 105 : 58;
+          const jitterMs = Math.floor(Math.random() * 48);
+          const hesitateMs = Math.random() < 0.1 ? 85 : 0;
+          timer = window.setTimeout(tickBot, baseCharMs + jitterMs + hesitateMs);
+          return;
+        }
+
+        // 4. Short human beat before pressing Enter
+        if (!pendingCmd.readyToSubmit) {
+          pendingCmd.readyToSubmit = true;
+          timer = window.setTimeout(tickBot, 220);
+          return;
+        }
+
+        const { goal, command } = pendingCmd;
+        pendingCmd = null;
+        readWaitCompleted = false;
+        executeBotDecision(goal, command);
+        timer = window.setTimeout(tickBot, 160);
+        return;
+      }
+
+      // Fast / Turbo direct execution
+      const decision = decideNextBotCommand(ws, { humanStyle: false });
+      if (decision.kind === 'stop') {
+        if (!botFinishReportedRef.current) {
+          botFinishReportedRef.current = true;
+          onBotFinishRef.current?.(decision.victory, decision.reason, ws);
+        }
+        return;
+      }
+
+      executeBotDecision(decision.goal, decision.command);
+      timer = window.setTimeout(tickBot, stepDelayMs);
+    };
+
+    timer = window.setTimeout(tickBot, botSpeed === 'turbo' ? 30 : isWatch ? 600 : 200);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [botActive, botSpeed, renderCommandPane, resumeFromPagination, setPhaseSync, startGameplayFromTitle, submitCommand]);
+
+  // Idle Auto-WAIT Timer (WaitCountdown): ~18s of inactivity injects WAIT + Enter (paused while bot is driving)
   useEffect(() => {
     const id = window.setInterval(() => {
       if (
+        botActiveRef.current ||
         phaseRef.current !== 'PLAYING' ||
         isTypingOutputRef.current ||
         outputQueueRef.current.length > 0 ||
@@ -898,10 +1119,16 @@ export const SpectrumViewport: React.FC<SpectrumViewportProps> = ({
           <span>{world.nightDay === 1 ? 'Day' : 'Night'}</span>
           <span aria-hidden="true">·</span>
           <span>Mastered {pct}%</span>
-          {phase === 'PLAYING' && (
+          {phase === 'PLAYING' && !botActive && (
             <>
               <span aria-hidden="true">·</span>
               <span>Auto-WAIT {idleRemaining}s</span>
+            </>
+          )}
+          {botActive && (
+            <>
+              <span aria-hidden="true">·</span>
+              <span className="text-emerald-400">Self-Play Active</span>
             </>
           )}
           {phase === 'PAGINATING' && (

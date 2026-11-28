@@ -57,6 +57,8 @@ export function describeCurrentRoom(state: WorldState): string[] {
   if (visibleExits.length > 0) {
     const dirNames = visibleExits.map((e) => directionCodeToWord(e.direction).toLowerCase());
     lines.push(`Exits lead ${dirNames.join(', ')}.`);
+  } else {
+    lines.push('There are no visible exits.');
   }
 
   // Visible objects & characters in room
@@ -168,7 +170,7 @@ function tryMoveActor(state: WorldState, actorId: number, dirCode: number): { ok
             moved: false,
           };
         }
-      } else if (!gate.flags.openOrSit) {
+      } else if (!gate.flags.openOrSit && !gate.nameWords.includes('CRACK')) {
         return {
           ok: true,
           messages: emit(`The ${gateName} is closed.`),
@@ -353,6 +355,18 @@ export function executeClause(state: WorldState, clause: ParsedClause): ActionEx
     return { messages: msgs, advanceWorldTurn: true };
   }
 
+  // Special: From west bank of Black River (room 66), allow targeting the wooden boat (#41) on the east bank (room 67)
+  if (
+    ['PULL', 'THROW', 'TIE', 'TAKE', 'GET'].includes(clause.verb ?? '') &&
+    actorRoomId === 66 &&
+    clause.noun1?.noun?.toUpperCase() === 'BOAT'
+  ) {
+    const boat = state.objectMap.get(41);
+    if (boat && boat.containerId === 0xff && boat.locations.includes(67)) {
+      return executeSingleTargetVerb(state, actorId, clause, boat, null, canSee);
+    }
+  }
+
   if (res1.kind === 'none' && clause.noun1) {
     return {
       messages: sayOut(
@@ -382,7 +396,7 @@ export function executeClause(state: WorldState, clause: ParsedClause): ActionEx
     );
     if (res2.kind === 'object') {
       obj2 = res2.object;
-    } else if (res2.kind === 'none') {
+    } else if (res2.kind === 'none' && clause.verb !== 'ASK') {
       return {
         messages: sayOut(`You don't see any ${clause.noun2.rawText.toLowerCase()} here.`),
         advanceWorldTurn: false,
@@ -414,12 +428,15 @@ function executeSingleTargetVerb(
   // EXAMINE / LOOK AT
   if (verb === 'EXAMINE' || (verb === 'LOOK' && obj1)) {
     if (!obj1) return { messages: describeCurrentRoom(state), advanceWorldTurn: false };
+    obj1.customState = { ...(obj1.customState ?? {}), examined: true };
     const name = formatObjectName(obj1);
-    const msgs = sayOut(
-      obj1.description && obj1.description !== name
-        ? `${capitalizeFirst(name)}: ${obj1.description}.`
-        : `You see nothing special about the ${name}.`
-    );
+    const extraRingHint =
+      obj1.id === 16
+        ? 'A smooth band of gold that feels strangely warm and promises invisibility if worn.'
+        : obj1.description && obj1.description !== name
+          ? `${capitalizeFirst(name)}: ${obj1.description}.`
+          : `You see nothing special about the ${name}.`;
+    const msgs = sayOut(extraRingHint);
     if (obj1.flags.openOrSit && !obj1.flags.isCharacter) {
       const inside = state.objects.filter((c) => c.containerId === obj1.id && c.flags.visible);
       if (inside.length > 0) {
@@ -432,10 +449,24 @@ function executeSingleTargetVerb(
     return { messages: msgs, advanceWorldTurn: true };
   }
 
-  // TAKE / GET
+  // TAKE / GET (including TAKE OFF <worn item>)
   if (verb === 'TAKE') {
     if (!obj1) return { messages: sayOut('Take what?'), advanceWorldTurn: false };
     const name = formatObjectName(obj1);
+    if (clause.preposition1 === 'OFF') {
+      if (obj1.containerId === actorId && obj1.customState?.worn) {
+        obj1.customState = { ...(obj1.customState ?? {}), worn: false };
+        if (obj1.id === 16 || obj1.nameWords.includes('RING')) {
+          actor.customState = { ...(actor.customState ?? {}), invisible: false };
+          return {
+            messages: sayOut(`You slip off the ${name} and become visible once more.`),
+            advanceWorldTurn: true,
+          };
+        }
+        return { messages: sayOut(`You take off the ${name}.`), advanceWorldTurn: true };
+      }
+      return { messages: sayOut(`You aren't wearing the ${name}.`), advanceWorldTurn: false };
+    }
     if (obj1.containerId === actorId) {
       return { messages: sayOut(`${actorLabel(state, actorId)} already ${isPlayer ? 'have' : 'has'} the ${name}.`), advanceWorldTurn: false };
     }
@@ -451,8 +482,24 @@ function executeSingleTargetVerb(
         return { messages: sayOut(`${capitalizeFirst(formatObjectName(holder))} won't let you take the ${name}!`), advanceWorldTurn: true };
       }
     }
+    if (obj1.id === 41 && actorRoomId === 66 && obj1.containerId === 0xff && obj1.locations.includes(67)) {
+      const hasRope = state.objects.some((o) => o.id === 18 && o.containerId === actorId);
+      if (!hasRope) {
+        return {
+          messages: sayOut('The wooden boat is on the far bank of the black river. You need a rope to reach it.'),
+          advanceWorldTurn: false,
+        };
+      }
+      obj1.locations = [66];
+      obj1.containerId = actorId;
+      return {
+        messages: sayOut('You cast your rope across the black river, hook the wooden boat, and pull it in!'),
+        advanceWorldTurn: true,
+      };
+    }
+    const effectiveSize = obj1.id === 41 ? 24 : Math.max(1, obj1.size);
     const load = getCarryLoad(state, actorId);
-    if (load + Math.max(1, obj1.size) > Math.max(32, actor.volume)) {
+    if (load + effectiveSize > Math.max(32, actor.volume)) {
       return { messages: sayOut(`${actorLabel(state, actorId)} ${isPlayer ? 'are' : 'is'} carrying too much already!`), advanceWorldTurn: true };
     }
     obj1.containerId = actorId;
@@ -470,12 +517,39 @@ function executeSingleTargetVerb(
     if (obj1.containerId !== actorId) {
       return { messages: sayOut(`${actorLabel(state, actorId)} ${isPlayer ? 'do' : 'does'} not have the ${name}.`), advanceWorldTurn: false };
     }
+    if (obj1.customState?.worn) {
+      obj1.customState = { ...(obj1.customState ?? {}), worn: false };
+      if (obj1.id === 16 || obj1.nameWords.includes('RING')) {
+        actor.customState = { ...(actor.customState ?? {}), invisible: false };
+      }
+    }
     obj1.containerId = 0xff;
     moveObjectAndContentsToRoom(state, obj1.id, actorRoomId);
     return {
       messages: sayOut(`${actorLabel(state, actorId)} ${isPlayer ? 'drop' : 'drops'} the ${name}.`),
       advanceWorldTurn: true,
     };
+  }
+
+  // WEAR / PUT ON
+  if (verb === 'WEAR' || (verb === 'PUT' && clause.preposition1 === 'ON' && !obj2)) {
+    if (!obj1) return { messages: sayOut('Wear what?'), advanceWorldTurn: false };
+    const name = formatObjectName(obj1);
+    if (obj1.containerId !== actorId) {
+      return { messages: sayOut(`You aren't carrying the ${name}.`), advanceWorldTurn: false };
+    }
+    if (obj1.id === 16 || obj1.nameWords.includes('RING')) {
+      if (obj1.customState?.worn) {
+        return { messages: sayOut(`You are already wearing the ${name}.`), advanceWorldTurn: false };
+      }
+      obj1.customState = { ...(obj1.customState ?? {}), worn: true };
+      actor.customState = { ...(actor.customState ?? {}), invisible: true };
+      return {
+        messages: sayOut(`You slip the ${name} onto your finger and vanish from sight!`),
+        advanceWorldTurn: true,
+      };
+    }
+    return { messages: sayOut(`You can't wear the ${name}.`), advanceWorldTurn: false };
   }
 
   // PUT <OBJ1> IN / ON <OBJ2>
@@ -490,6 +564,12 @@ function executeSingleTargetVerb(
     const rem = obj2.volume - getCarryLoad(state, obj2.id);
     if (obj1.size > Math.max(4, rem)) {
       return { messages: sayOut(`The ${n2} is too full for the ${n1}.`), advanceWorldTurn: true };
+    }
+    if (obj1.customState?.worn) {
+      obj1.customState = { ...(obj1.customState ?? {}), worn: false };
+      if (obj1.id === 16 || obj1.nameWords.includes('RING')) {
+        actor.customState = { ...(actor.customState ?? {}), invisible: false };
+      }
     }
     obj1.containerId = obj2.id;
     moveObjectAndContentsToRoom(state, obj1.id, getEntityRoomId(state, obj2.id));
@@ -679,12 +759,32 @@ function executeSingleTargetVerb(
     if (obj1.id === 63) {
       return { messages: sayOut('Thorin says: "Onward to the Lonely Mountain and our gold!"'), advanceWorldTurn: true };
     }
+    if (obj1.id === 68) {
+      obj1.customState = { ...(obj1.customState ?? {}), riddled: true };
+      const hasRing = getEntityRoomId(state, 16) === 0 || state.objectMap.get(16)?.containerId === 0;
+      if (hasRing) {
+        return {
+          messages: sayOut('Gollum shrieks: "Thief! Baggins! It stole our preciousss!"'),
+          advanceWorldTurn: true,
+        };
+      }
+      return {
+        messages: sayOut('Gollum cackles from the dark water: "Ask us a riddle, yes, preciousss! Where did we drop it?"'),
+        advanceWorldTurn: true,
+      };
+    }
     return { messages: sayOut(`${charName} says nothing useful.`), advanceWorldTurn: true };
   }
 
   if (verb === 'GIVE') {
     if (!obj1 || !obj2 || !obj2.flags.isCharacter) return { messages: sayOut('Give what to whom?'), advanceWorldTurn: false };
     if (obj1.containerId !== actorId) return { messages: sayOut(`You don't have the ${formatObjectName(obj1)}.`), advanceWorldTurn: false };
+    if (obj1.customState?.worn) {
+      obj1.customState = { ...(obj1.customState ?? {}), worn: false };
+      if (obj1.id === 16 || obj1.nameWords.includes('RING')) {
+        actor.customState = { ...(actor.customState ?? {}), invisible: false };
+      }
+    }
     obj1.containerId = obj2.id;
     obj2.affinity = Math.min(100, obj2.affinity + 25);
     const msgs = sayOut(`${actorLabel(state, actorId)} ${isPlayer ? 'give' : 'gives'} the ${formatObjectName(obj1)} to ${formatObjectName(obj2)}.`);
@@ -716,6 +816,18 @@ function executeSingleTargetVerb(
         .sort((a, b) => b.strength - a.strength)[0] ??
       null;
 
+    // Special: Throwing rope across Black River (room 66) pulls wooden boat (#41) from room 67
+    if (verb === 'THROW' && obj1.id === 18 && actorRoomId === 66) {
+      const boat = state.objectMap.get(41);
+      if (boat && boat.containerId === 0xff && boat.locations.includes(67)) {
+        boat.locations = [66];
+        return {
+          messages: sayOut('You throw the rope across the black river, snag the wooden boat, and haul it onto your bank!'),
+          advanceWorldTurn: true,
+        };
+      }
+    }
+
     // Special: Bard + Bow + Strong Arrow vs Smaug
     if (obj1.id === 60 && actorId === 70 && state.objects.some((o) => o.id === 25 && o.containerId === actorId) && state.objects.some((o) => o.id === 26 && o.containerId === actorId)) {
       obj1.flags.brokenOrDead = true;
@@ -736,6 +848,21 @@ function executeSingleTargetVerb(
       return {
         messages: sayOut('Your blow bounces harmlessly off Smaug\'s armoured scales!'),
         advanceWorldTurn: true,
+      };
+    }
+
+    // Self-inflicted end (e.g. KILL ME when trapped in Room 47)
+    if (isPlayer && obj1.id === state.playerId) {
+      actor.flags.brokenOrDead = true;
+      state.gameOver = true;
+      const pct = calculatePercentageComplete(state).toFixed(1);
+      return {
+        messages: [
+          'You have slain yourself!',
+          `You have mastered ${pct}% of this adventure.`,
+          'Press ENTER or click New Game to start again.',
+        ],
+        advanceWorldTurn: false,
       };
     }
 
@@ -764,6 +891,66 @@ function executeSingleTargetVerb(
     }
 
     return { messages: msgs, advanceWorldTurn: true };
+  }
+
+  // FOLLOW <CHARACTER>
+  if (verb === 'FOLLOW') {
+    if (!obj1 || !obj1.flags.isCharacter) {
+      return { messages: sayOut('Follow whom?'), advanceWorldTurn: false };
+    }
+    actor.customState = { ...(actor.customState ?? {}), followingId: obj1.id };
+    return {
+      messages: sayOut(`${actorLabel(state, actorId)} ${isPlayer ? 'follow' : 'follows'} ${obj1.id === state.playerId ? 'you' : formatObjectName(obj1)}.`),
+      advanceWorldTurn: true,
+    };
+  }
+
+  // LIFT / PUSH / PULL
+  if (verb === 'LIFT' || verb === 'PUSH' || verb === 'PULL') {
+    if (!obj1) {
+      return { messages: sayOut(`${capitalizeFirst(verb.toLowerCase())} what?`), advanceWorldTurn: false };
+    }
+    const name = formatObjectName(obj1);
+    if (obj1.id === 41 && actorRoomId === 66 && obj1.containerId === 0xff && obj1.locations.includes(67)) {
+      const hasRope = state.objects.some((o) => o.id === 18 && o.containerId === actorId);
+      if (!hasRope) {
+        return {
+          messages: sayOut('The wooden boat is on the opposite bank. If only you had a rope to pull it across.'),
+          advanceWorldTurn: false,
+        };
+      }
+      obj1.locations = [66];
+      return {
+        messages: sayOut('Using your rope, you pull the wooden boat across the black river onto the west bank!'),
+        advanceWorldTurn: true,
+      };
+    }
+    if (obj1.size >= 100 || obj1.locations.length > 1) {
+      return {
+        messages: sayOut(`You strain against the ${name}, but it is far too heavy to budge.`),
+        advanceWorldTurn: true,
+      };
+    }
+    return {
+      messages: sayOut(`You ${verb.toLowerCase()} the ${name}, but find nothing underneath.`),
+      advanceWorldTurn: true,
+    };
+  }
+
+  // EAT
+  if (verb === 'EAT') {
+    if (!obj1) return { messages: sayOut('Eat what?'), advanceWorldTurn: false };
+    const name = formatObjectName(obj1);
+    if (obj1.nameWords.includes('FOOD') || obj1.nameWords.includes('LUNCH')) {
+      obj1.containerId = 0;
+      obj1.locations = [0];
+      actor.combatDefense = Math.min(100, actor.combatDefense + 15);
+      return {
+        messages: sayOut(`${actorLabel(state, actorId)} ${isPlayer ? 'eat' : 'eats'} the ${name}. Most refreshing!`),
+        advanceWorldTurn: true,
+      };
+    }
+    return { messages: sayOut(`You can't eat the ${name}!`), advanceWorldTurn: false };
   }
 
   return {

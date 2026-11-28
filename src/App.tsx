@@ -3,9 +3,10 @@ import { decodeBundledHobbitTzx } from './assets/bundledTapeData';
 import { GameDatabase } from './assets/types';
 import { extractHobbitFromTape } from './assets/tzxAdapter';
 import { createVerticalSliceDatabase } from './assets/verticalSliceFixture';
-import { createWorldState, WorldState } from './engine/worldState';
-import { RenderSpeed, SpectrumViewport, TextSpeed, ViewMode } from './ui/SpectrumViewport';
-import { WilderlandInspector } from './ui/WilderlandInspector';
+import { BotRunRecord, BotSpeed } from './engine/selfPlayBot';
+import { calculatePercentageComplete, createWorldState, WorldState } from './engine/worldState';
+import { BotStepEvent, RenderSpeed, SpectrumViewport, TextSpeed, ViewMode } from './ui/SpectrumViewport';
+import { InspectorTab, WilderlandInspector } from './ui/WilderlandInspector';
 
 function loadDefaultDatabase(): GameDatabase {
   try {
@@ -18,21 +19,61 @@ function loadDefaultDatabase(): GameDatabase {
 export default function App() {
   const [db, setDb] = useState<GameDatabase>(() => loadDefaultDatabase());
   const [world, setWorld] = useState<WorldState>(() => createWorldState(db));
+  const [worldResetKey, setWorldResetKey] = useState<number>(0);
   const [renderSpeed, setRenderSpeed] = useState<RenderSpeed>('slow');
   const [textSpeed, setTextSpeed] = useState<TextSpeed>('teletype');
   const [viewMode, setViewMode] = useState<ViewMode>('auto');
   const [showInspector, setShowInspector] = useState<boolean>(true);
+  const [inspectorTab, setInspectorTab] = useState<InspectorTab>('npcs');
   const [seedInput, setSeedInput] = useState<string>(() => String(world.prng.initialSeed));
   const [tapeError, setTapeError] = useState<string | null>(null);
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  const loadDatabase = useCallback((nextDb: GameDatabase, customSeed?: number) => {
-    const nextWorld = createWorldState(nextDb, customSeed);
-    setDb(nextDb);
-    setWorld(nextWorld);
-    setSeedInput(String(nextWorld.prng.initialSeed));
-    setTapeError(null);
-  }, []);
+  const [botActive, setBotActive] = useState<boolean>(false);
+  const [botSpeed, setBotSpeed] = useState<BotSpeed>('watch');
+  const [currentGoal, setCurrentGoal] = useState<string>('');
+  const [currentRun, setCurrentRun] = useState<BotRunRecord | null>(null);
+  const [pastRuns, setPastRuns] = useState<BotRunRecord[]>([]);
+
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const runStartPerfRef = useRef<number>(0);
+  const seenMilestonesRef = useRef<Set<string>>(new Set());
+
+  const finalizeActiveRun = useCallback(
+    (status: 'completed' | 'failed' | 'stopped', victory: boolean, reason?: string, finalWorld?: WorldState) => {
+      setBotActive(false);
+      setCurrentGoal('');
+      setCurrentRun((prev) => {
+        if (!prev || prev.status !== 'running') return prev;
+        const finished: BotRunRecord = {
+          ...prev,
+          status,
+          finishedAt: new Date().toISOString(),
+          durationMs: Math.max(0, Math.round(performance.now() - runStartPerfRef.current)),
+          endTurn: finalWorld ? finalWorld.turnCount : prev.endTurn,
+          victory,
+          finalPct: finalWorld ? calculatePercentageComplete(finalWorld) : prev.finalPct,
+          failureReason: victory ? undefined : reason,
+        };
+        setPastRuns((runs) => [finished, ...runs.filter((r) => r.id !== finished.id)].slice(0, 15));
+        return finished;
+      });
+    },
+    []
+  );
+
+  const loadDatabase = useCallback(
+    (nextDb: GameDatabase, customSeed?: number) => {
+      setBotActive(false);
+      setCurrentGoal('');
+      const nextWorld = createWorldState(nextDb, customSeed);
+      setDb(nextDb);
+      setWorld(nextWorld);
+      setWorldResetKey((k) => k + 1);
+      setSeedInput(String(nextWorld.prng.initialSeed));
+      setTapeError(null);
+    },
+    []
+  );
 
   const handleTapeUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -49,18 +90,153 @@ export default function App() {
   };
 
   const handleResetGame = useCallback(() => {
+    setBotActive(false);
+    setCurrentGoal('');
     const parsedSeed = Number(seedInput);
     const nextSeed = Number.isFinite(parsedSeed) && seedInput.trim() !== '' ? parsedSeed : undefined;
     const nextWorld = createWorldState(db, nextSeed);
     setWorld(nextWorld);
+    setWorldResetKey((k) => k + 1);
     setSeedInput(String(nextWorld.prng.initialSeed));
   }, [db, seedInput]);
 
   const handleNewRandomSeed = useCallback(() => {
+    setBotActive(false);
+    setCurrentGoal('');
     const nextWorld = createWorldState(db);
     setWorld(nextWorld);
+    setWorldResetKey((k) => k + 1);
     setSeedInput(String(nextWorld.prng.initialSeed));
   }, [db]);
+
+  const handleStartBot = useCallback(
+    (freshSeed: boolean) => {
+      let targetWorld = world;
+      if (freshSeed || world.gameOver) {
+        targetWorld = createWorldState(db);
+        setWorld(targetWorld);
+        setWorldResetKey((k) => k + 1);
+        setSeedInput(String(targetWorld.prng.initialSeed));
+      }
+
+      seenMilestonesRef.current = new Set();
+      runStartPerfRef.current = performance.now();
+      const runRecord: BotRunRecord = {
+        id: `run-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        seed: targetWorld.prng.initialSeed,
+        sourceName: db.sourceName,
+        status: 'running',
+        startedAt: new Date().toISOString(),
+        durationMs: 0,
+        startTurn: targetWorld.turnCount,
+        endTurn: targetWorld.turnCount,
+        victory: false,
+        finalPct: calculatePercentageComplete(targetWorld),
+        milestones: [],
+        steps: [],
+      };
+      setCurrentRun(runRecord);
+      setCurrentGoal('Starting adventure');
+      setShowInspector(true);
+      setInspectorTab('bot');
+      setBotActive(true);
+    },
+    [db, world]
+  );
+
+  const handleStopBot = useCallback(() => {
+    finalizeActiveRun('stopped', world.victory, 'Stopped by user', world);
+  }, [finalizeActiveRun, world]);
+
+  const handleBotSpeedChange = useCallback((nextSpeed: BotSpeed) => {
+    setBotSpeed(nextSpeed);
+    if (nextSpeed === 'turbo') {
+      setRenderSpeed('instant');
+      setTextSpeed('instant');
+    } else if (nextSpeed === 'watch') {
+      setRenderSpeed('slow');
+      setTextSpeed('teletype');
+    }
+  }, []);
+
+  const handleBotStep = useCallback((ev: BotStepEvent) => {
+    setCurrentGoal(ev.goal);
+    const ws = ev.world;
+    const addMilestone = (
+      milestones: Array<{ turn: number; roomId: number; label: string }>,
+      key: string,
+      label: string
+    ) => {
+      if (!seenMilestonesRef.current.has(key)) {
+        seenMilestonesRef.current.add(key);
+        milestones.push({ turn: ev.turn, roomId: ev.roomId, label });
+      }
+    };
+
+    setCurrentRun((prev) => {
+      if (!prev || prev.status !== 'running') return prev;
+      const nextMilestones = [...prev.milestones];
+
+      if (ws.objectMap.get(14)?.containerId === 0) {
+        addMilestone(nextMilestones, 'sword', 'Acquired Short Strong Sword');
+      }
+      if (ws.moonLettersRevealed) {
+        addMilestone(nextMilestones, 'moon', 'Deciphered Moon-Letters');
+      }
+      if (ws.visitedMilestones.has(17)) {
+        addMilestone(nextMilestones, 'gollum', "Visited Gollum's Dark Lake");
+      }
+      if (ws.objectMap.get(16)?.containerId === 0) {
+        addMilestone(nextMilestones, 'ring_taken', 'Found Golden Ring');
+      }
+      if (ws.objectMap.get(16)?.containerId === 0 && ws.objectMap.get(16)?.customState?.worn) {
+        addMilestone(nextMilestones, 'ring_worn', 'Put on Golden Ring (Invisible)');
+      }
+      if (ws.objectMap.get(41)?.containerId === 0) {
+        addMilestone(nextMilestones, 'boat', 'Recovered Wooden Boat');
+      }
+      if (ws.objectMap.get(70)?.customState?.followingId === 0) {
+        addMilestone(nextMilestones, 'bard', 'Recruited Bard');
+      }
+      if (ws.objectMap.get(60)?.flags.brokenOrDead) {
+        addMilestone(nextMilestones, 'smaug', 'Slain Smaug');
+      }
+      if (ws.objectMap.get(35)?.containerId === 0) {
+        addMilestone(nextMilestones, 'treasure', "Taken Dragon's Treasure");
+      }
+      if (ws.victory) {
+        addMilestone(nextMilestones, 'victory', 'Returned Treasure to Bag End');
+      }
+
+      const stepLog = {
+        step: prev.steps.length + 1,
+        turn: ev.turn,
+        roomId: ev.roomId,
+        roomName: ev.roomName,
+        goal: ev.goal,
+        command: ev.command,
+        response: ev.response,
+        pct: ev.pct,
+      };
+
+      return {
+        ...prev,
+        durationMs: Math.max(0, Math.round(performance.now() - runStartPerfRef.current)),
+        endTurn: ev.turn,
+        finalPct: ev.pct,
+        victory: ws.victory,
+        milestones: nextMilestones,
+        steps: [...prev.steps, stepLog],
+      };
+    });
+  }, []);
+
+  const handleBotFinish = useCallback(
+    (victory: boolean, reason: string, finalWorld: WorldState) => {
+      finalizeActiveRun(victory ? 'completed' : 'failed', victory, reason, finalWorld);
+    },
+    [finalizeActiveRun]
+  );
 
   return (
     <div className="min-h-screen bg-zinc-950 text-zinc-100 flex flex-col">
@@ -127,6 +303,26 @@ export default function App() {
         </div>
 
         <div className="flex flex-wrap items-center gap-3">
+          {/* Self-Play Bot Trigger */}
+          <button
+            type="button"
+            onClick={(e) => {
+              e.currentTarget.blur();
+              if (botActive) {
+                handleStopBot();
+              } else {
+                handleStartBot(false);
+              }
+            }}
+            className={`px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              botActive
+                ? 'bg-red-600 hover:bg-red-500 text-white border-red-500'
+                : 'bg-emerald-700 hover:bg-emerald-600 text-white border-emerald-600'
+            }`}
+          >
+            {botActive ? 'Stop Self-Play' : 'Self-Play Bot'}
+          </button>
+
           {/* Draw Mode Segmented Control */}
           <div className="flex items-center gap-1 p-1 bg-zinc-900 rounded-lg border border-zinc-800">
             <button
@@ -240,18 +436,37 @@ export default function App() {
           <SpectrumViewport
             db={db}
             world={world}
+            worldResetKey={worldResetKey}
             renderSpeed={renderSpeed}
             textSpeed={textSpeed}
             viewMode={viewMode}
+            botActive={botActive}
+            botSpeed={botSpeed}
             onWorldChange={setWorld}
             onResetGame={handleNewRandomSeed}
+            onBotStep={handleBotStep}
+            onBotFinish={handleBotFinish}
           />
           <p className="mt-3 text-xs text-zinc-500 text-center max-w-[720px]">
             Type commands directly on your keyboard (e.g. OPEN ROUND GREEN DOOR, EAST, ASK GANDALF ABOUT MAP, SAY TO THORIN "OPEN CHEST"). Arrow keys move W/N/E/S. @ repeats last command.
           </p>
         </div>
 
-        {showInspector && <WilderlandInspector world={world} />}
+        {showInspector && (
+          <WilderlandInspector
+            world={world}
+            activeTab={inspectorTab}
+            onTabChange={setInspectorTab}
+            botActive={botActive}
+            botSpeed={botSpeed}
+            currentGoal={currentGoal}
+            currentRun={currentRun}
+            pastRuns={pastRuns}
+            onBotSpeedChange={handleBotSpeedChange}
+            onStartBot={handleStartBot}
+            onStopBot={handleStopBot}
+          />
+        )}
       </main>
     </div>
   );

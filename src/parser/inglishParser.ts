@@ -221,9 +221,9 @@ export class InglishParser {
 
     const rawText = tokens.map((t) => (t.kind === 'quote' ? `"${t.raw}"` : t.raw)).join(' ');
 
-    // Special handling for SAY [TO] <CHARACTER> "<CLAUSES>"
+    // Special handling for SAY / TALK [TO] <CHARACTER> "<CLAUSES>"
     const firstWord = tokens[0].canonical ?? tokens[0].upper;
-    if (firstWord === 'SAY') {
+    if (firstWord === 'SAY' || firstWord === 'TALK') {
       const quoteIdx = tokens.findIndex((t) => t.kind === 'quote');
       if (quoteIdx >= 0) {
         const beforeQuote = tokens.slice(1, quoteIdx);
@@ -470,6 +470,11 @@ export function resolveNounInScope(
 
   const targetNoun = phrase.noun.toUpperCase();
   const targetAdjs = phrase.adjectives.map((a) => a.toUpperCase());
+
+  if (targetAdjs.length === 0 && ['ME', 'MYSELF', 'YOU', 'BILBO'].includes(targetNoun)) {
+    const player = allObjects.find((o) => o.id === 0);
+    if (player) return { kind: 'object', object: player };
+  }
 
   const matchesPhrase = (words: string[]): number => {
     const upperWords = words.map((w) => w.toUpperCase());

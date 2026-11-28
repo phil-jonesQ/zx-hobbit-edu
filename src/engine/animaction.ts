@@ -57,9 +57,17 @@ export function stepWorldTurn(state: WorldState): { messages: string[]; redrawPi
   }
 
   // 2. Step every living character (isCharacter && !brokenOrDead && id !== 0)
-  const chars = state.objects.filter((o) => o.id !== state.playerId && o.flags.isCharacter && !o.flags.brokenOrDead);
+  // Process actors with queued SAY orders first so commanded allies act immediately.
+  const chars = state.objects
+    .filter((o) => o.id !== state.playerId && o.flags.isCharacter && !o.flags.brokenOrDead)
+    .sort((a, b) => {
+      const aHasQ = (state.queuedParsedClauses.get(a.id)?.length ?? 0) > 0 ? 0 : 1;
+      const bHasQ = (state.queuedParsedClauses.get(b.id)?.length ?? 0) > 0 ? 0 : 1;
+      return aHasQ - bHasQ || a.id - b.id;
+    });
 
   for (const npc of chars) {
+    if (state.gameOver || npc.flags.brokenOrDead) continue;
     const npcRoomId = getEntityRoomId(state, npc.id);
     const npcName = formatObjectName(npc);
     const sameLitRoom = () => npcRoomId === state.currentRoomId && isLocationLit(state, state.currentRoomId);
@@ -98,6 +106,21 @@ export function stepWorldTurn(state: WorldState): { messages: string[]; redrawPi
     }
 
     npc.scriptStep++;
+
+    // A2) Active FOLLOW <targetId> behaviour (e.g. SAY TO BARD "FOLLOW ME")
+    const followTargetId = npc.customState?.followingId;
+    if (typeof followTargetId === 'number') {
+      const targetRoomId = getEntityRoomId(state, followTargetId);
+      if (npcRoomId !== targetRoomId) {
+        const nextStep = findNextOpenStep(state, npcRoomId, targetRoomId);
+        if (nextStep !== null) {
+          moveObjectAndContentsToRoom(state, npc.id, nextStep);
+          const pretty = npcName[0].toUpperCase() + npcName.slice(1);
+          logEvent(`${pretty} follows you.`, nextStep);
+        }
+      }
+      continue;
+    }
 
     // B) Signature Autonomous NPC Behaviours ("Animaction")
     // Thorin (0x3F = 63): follows Bilbo sometimes, or sits down and sings about gold
@@ -163,22 +186,42 @@ export function stepWorldTurn(state: WorldState): { messages: string[]; redrawPi
       continue;
     }
 
-    // Gollum (0x44 = 68): lurks in Loc 17, mutters or attacks if Bilbo is there
+    const playerInvisible = Boolean(
+      state.objectMap.get(16)?.containerId === 0 && state.objectMap.get(16)?.customState?.worn
+    );
+
+    // Gollum (0x44 = 68): lurks in Loc 17, mutters or attacks if Bilbo is visible
     if (npc.id === 68) {
       if (npcRoomId === state.currentRoomId) {
-        if (state.prng.next() < 0.45) {
+        if (playerInvisible) {
+          logEvent('Gollum hisses blindly in the dark: "Where is it? Where is our preciousss?"');
+        } else if (state.prng.next() < 0.65) {
           logEvent('Gollum hisses: "What has it got in its pocketses, precious?"');
         } else {
-          attackPlayer(state, npc, 'Gollum lunges at you from the dark water!', logEvent);
+          attackPlayer(state, npc, 'Gollum lunges at you from the dark water!', logEvent, 28, 6, 12);
         }
       }
       continue;
     }
 
-    // Smaug (0x3C = 60): guards Loc 41, breathes fire
+    // Smaug (0x3C = 60): guards Loc 41, breathes fire (or sniffs blindly if Bilbo wears the Ring)
     if (npc.id === 60) {
       if (npcRoomId === state.currentRoomId) {
-        attackPlayer(state, npc, 'Smaug unleashes a searing blast of dragon fire!', logEvent, 85);
+        if (playerInvisible && state.prng.next() < 0.85) {
+          logEvent('Smaug sniffs the air suspiciously, unable to spot your invisible form!');
+        } else {
+          attackPlayer(
+            state,
+            npc,
+            playerInvisible
+              ? 'Smaug sweeps the hall blindly with a gout of dragon fire!'
+              : 'Smaug unleashes a searing blast of dragon fire!',
+            logEvent,
+            playerInvisible ? 25 : 85,
+            14,
+            26
+          );
+        }
       }
       continue;
     }
@@ -186,8 +229,12 @@ export function stepWorldTurn(state: WorldState): { messages: string[]; redrawPi
     // Trolls (71, 72): guard Loc 5, attack intruders
     if (npc.id === 71 || npc.id === 72) {
       if (npcRoomId === state.currentRoomId) {
-        if (state.prng.next() < 0.6) {
-          attackPlayer(state, npc, `The ${npcName} swings a heavy club at you!`, logEvent, 48);
+        if (playerInvisible) {
+          if (state.prng.next() < 0.35) {
+            logEvent(`The ${npcName} blinks in confusion, sensing someone nearby.`);
+          }
+        } else if (state.prng.next() < 0.6) {
+          attackPlayer(state, npc, `The ${npcName} swings a heavy club at you!`, logEvent, 48, 14, 24);
         } else {
           logEvent(`The ${npcName} grunts: "Mutton today, mutton tomorrow!"`);
         }
@@ -198,8 +245,17 @@ export function stepWorldTurn(state: WorldState): { messages: string[]; redrawPi
     // Goblins (61, 69, 73, 74, 75, 76): patrol, open goblin doors, capture Bilbo to Loc 13!
     if (npc.nameWords.includes('GOBLIN')) {
       if (npcRoomId === state.currentRoomId) {
+        if (playerInvisible) {
+          if (state.prng.next() < 0.35) {
+            logEvent(`The ${npcName} peers into the shadows, blind to your invisible presence.`);
+          }
+          continue;
+        }
+        const playerHasSting = state.objectMap.get(14)?.containerId === 0;
+        const captureChance = playerHasSting ? 0.14 : 0.38;
+        const hitChance = playerHasSting ? 22 : 35;
         // ActionGoblinCapture: chance to drag Bilbo to Goblins Dungeon (Loc 13) if not already there
-        if (state.currentRoomId !== 13 && state.prng.next() < 0.4) {
+        if (state.currentRoomId !== 13 && state.prng.next() < captureChance) {
           moveObjectAndContentsToRoom(state, state.playerId, 13);
           moveObjectAndContentsToRoom(state, npc.id, 13);
           const goblinDoor = state.objectMap.get(17);
@@ -208,7 +264,7 @@ export function stepWorldTurn(state: WorldState): { messages: string[]; redrawPi
           redrawPicture = true;
           continue;
         }
-        attackPlayer(state, npc, `The ${npcName} slashes at you with a jagged blade!`, logEvent, 35);
+        attackPlayer(state, npc, `The ${npcName} slashes at you with a jagged blade!`, logEvent, hitChance, 6, 14);
         continue;
       }
       // Action_OpenTheGoblinsDoor + patrol
@@ -230,7 +286,11 @@ export function stepWorldTurn(state: WorldState): { messages: string[]; redrawPi
     // Warg (67) & Woodelves (64)
     if (npc.id === 67) {
       if (npcRoomId === state.currentRoomId) {
-        attackPlayer(state, npc, 'The vicious warg snaps at your heels!', logEvent, 38);
+        if (playerInvisible) {
+          logEvent('The vicious warg prowls and sniffs wildly, unable to see you.');
+        } else {
+          attackPlayer(state, npc, 'The vicious warg snaps at your heels!', logEvent, 35, 8, 16);
+        }
       } else if (state.prng.next() < 0.3) {
         wanderRandomExit(state, npc.id, logEvent);
       }
@@ -273,6 +333,7 @@ function wanderRandomExit(
 
   const openExits = room.exits.filter((e) => {
     if (e.hiddenByMoonLetters) return false;
+    if (e.targetRoomId <= 0 || e.targetRoomId === 47) return false;
     if (e.gateObjectId === 0) return true;
     const g = state.objectMap.get(e.gateObjectId);
     return g ? g.flags.openOrSit || g.flags.brokenOrDead : false;
@@ -291,19 +352,47 @@ function wanderRandomExit(
   }
 }
 
+function findNextOpenStep(state: WorldState, fromRoomId: number, targetRoomId: number): number | null {
+  if (fromRoomId === targetRoomId) return null;
+  const queue: Array<{ roomId: number; firstStep: number | null }> = [{ roomId: fromRoomId, firstStep: null }];
+  const visited = new Set<number>([fromRoomId]);
+
+  while (queue.length > 0) {
+    const cur = queue.shift()!;
+    const room = state.locationMap.get(cur.roomId);
+    if (!room) continue;
+    for (const ex of room.exits) {
+      if (ex.hiddenByMoonLetters || ex.targetRoomId <= 0 || ex.targetRoomId === 47) continue;
+      if (ex.gateObjectId > 0) {
+        const g = state.objectMap.get(ex.gateObjectId);
+        // Allow following companions across open gates or rivers when player is leading
+        if (g && !g.flags.openOrSit && !g.flags.brokenOrDead && !g.nameWords.includes('RIVER')) continue;
+      }
+      if (visited.has(ex.targetRoomId)) continue;
+      const first = cur.firstStep ?? ex.targetRoomId;
+      if (ex.targetRoomId === targetRoomId) return first;
+      visited.add(ex.targetRoomId);
+      queue.push({ roomId: ex.targetRoomId, firstStep: first });
+    }
+  }
+  return null;
+}
+
 function attackPlayer(
   state: WorldState,
   attacker: ReturnType<WorldState['objectMap']['get']> & object,
   attackLine: string,
   logEvent: (msg: string, roomAfter?: number) => void,
-  hitChance = 40
+  hitChance = 40,
+  minDmg = 10,
+  maxDmg = 22
 ): void {
   const player = state.objectMap.get(state.playerId);
   if (!player || player.flags.brokenOrDead) return;
 
   const roll = state.prng.nextInt(1, 100);
   if (roll <= hitChance) {
-    player.combatDefense = Math.max(0, player.combatDefense - state.prng.nextInt(12, 28));
+    player.combatDefense = Math.max(0, player.combatDefense - state.prng.nextInt(minDmg, maxDmg));
     if (player.combatDefense <= 0) {
       player.flags.brokenOrDead = true;
       state.gameOver = true;

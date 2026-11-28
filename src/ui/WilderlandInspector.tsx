@@ -1,17 +1,53 @@
 import React, { useMemo, useState } from 'react';
+import { BotRunRecord, BotSpeed } from '../engine/selfPlayBot';
 import { formatLocationName, formatObjectName, getEntityRoomId, isLocationLit, WorldState } from '../engine/worldState';
 import { directionCodeToWord } from '../parser/inglishParser';
 import { ParserTestResult, runInglishParserUnitTests } from '../parser/inglishParser.test';
 
+export type InspectorTab = 'npcs' | 'map' | 'inventory' | 'parser' | 'bot';
+
 interface WilderlandInspectorProps {
   world: WorldState;
+  activeTab: InspectorTab;
+  onTabChange: (tab: InspectorTab) => void;
+  botActive: boolean;
+  botSpeed: BotSpeed;
+  currentGoal: string;
+  currentRun: BotRunRecord | null;
+  pastRuns: BotRunRecord[];
+  onBotSpeedChange: (speed: BotSpeed) => void;
+  onStartBot: (freshSeed: boolean) => void;
+  onStopBot: () => void;
 }
 
-type InspectorTab = 'npcs' | 'map' | 'inventory' | 'parser';
+function downloadRunJson(run: BotRunRecord): void {
+  const json = JSON.stringify(run, null, 2);
+  const blob = new Blob([json], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `hobbit-selfplay-seed-${run.seed}.json`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+}
 
-export const WilderlandInspector: React.FC<WilderlandInspectorProps> = ({ world }) => {
-  const [activeTab, setActiveTab] = useState<InspectorTab>('npcs');
+export const WilderlandInspector: React.FC<WilderlandInspectorProps> = ({
+  world,
+  activeTab,
+  onTabChange,
+  botActive,
+  botSpeed,
+  currentGoal,
+  currentRun,
+  pastRuns,
+  onBotSpeedChange,
+  onStartBot,
+  onStopBot,
+}) => {
   const [parserResults, setParserResults] = useState<ParserTestResult[] | null>(null);
+  const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
 
   const npcs = useMemo(
     () => world.objects.filter((o) => o.id !== world.playerId && o.flags.isCharacter),
@@ -19,6 +55,16 @@ export const WilderlandInspector: React.FC<WilderlandInspectorProps> = ({ world 
   );
 
   const currentRoom = world.locationMap.get(world.currentRoomId);
+
+  const displayedRun = useMemo(() => {
+    if (botActive && currentRun) return currentRun;
+    if (selectedRunId) {
+      if (currentRun?.id === selectedRunId) return currentRun;
+      const found = pastRuns.find((r) => r.id === selectedRunId);
+      if (found) return found;
+    }
+    return currentRun ?? pastRuns[0] ?? null;
+  }, [botActive, currentRun, pastRuns, selectedRunId]);
 
   const renderContainerChildren = (parentId: number, depth = 0): React.ReactNode => {
     const children = world.objects.filter((o) => o.containerId === parentId);
@@ -47,26 +93,27 @@ export const WilderlandInspector: React.FC<WilderlandInspectorProps> = ({ world 
       <div className="flex items-center justify-between border-b border-zinc-800 pb-3">
         <div>
           <h2 className="text-sm font-semibold text-zinc-100">Wilderland Inspector</h2>
-          <p className="text-xs text-zinc-400 mt-0.5">
+          <p className="text-xs text-zinc-400 mt-0.5 tabular-nums">
             Seed {world.prng.initialSeed} · {world.db.locations.length} rooms · {world.db.objects.length} entities
           </p>
         </div>
       </div>
 
       {/* Segmented Control */}
-      <div className="grid grid-cols-4 gap-1 p-1 bg-zinc-950 rounded-lg border border-zinc-800/80">
+      <div className="grid grid-cols-5 gap-1 p-1 bg-zinc-950 rounded-lg border border-zinc-800/80">
         {(
           [
             ['npcs', 'NPCs'],
             ['map', 'Map'],
             ['inventory', 'Items'],
             ['parser', 'Parser'],
+            ['bot', 'Bot'],
           ] as const
         ).map(([key, label]) => (
           <button
             key={key}
             type="button"
-            onClick={() => setActiveTab(key)}
+            onClick={() => onTabChange(key)}
             className={`px-2 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
               activeTab === key
                 ? 'bg-zinc-800 text-zinc-100 shadow-sm'
@@ -251,6 +298,210 @@ export const WilderlandInspector: React.FC<WilderlandInspectorProps> = ({ world 
               <p className="text-xs text-zinc-400">
                 Click Run Tests to verify Inglish clause splitting, pronoun resolution (IT/HIM/ALL), and recursive SAY speech delegation.
               </p>
+            )}
+          </div>
+        )}
+
+        {activeTab === 'bot' && (
+          <div className="space-y-4">
+            <div className="space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-xs font-semibold text-zinc-200">Self-Play Bot & Recorder</h3>
+                <div className="flex items-center gap-1 p-0.5 bg-zinc-950 rounded-md border border-zinc-800">
+                  {(
+                    [
+                      ['watch', 'Watch'],
+                      ['fast', 'Fast'],
+                      ['turbo', 'Turbo'],
+                    ] as const
+                  ).map(([spd, label]) => (
+                    <button
+                      key={spd}
+                      type="button"
+                      onClick={(e) => {
+                        e.currentTarget.blur();
+                        onBotSpeedChange(spd);
+                      }}
+                      className={`px-2 py-1 text-[11px] font-medium rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                        botSpeed === spd
+                          ? 'bg-zinc-800 text-zinc-100'
+                          : 'text-zinc-400 hover:text-zinc-200'
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2">
+                {botActive ? (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.currentTarget.blur();
+                      onStopBot();
+                    }}
+                    className="flex-1 px-3 py-1.5 text-xs font-medium bg-red-600 hover:bg-red-500 text-white rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    Stop Self-Play
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.currentTarget.blur();
+                      setSelectedRunId(null);
+                      onStartBot(false);
+                    }}
+                    className="flex-1 px-3 py-1.5 text-xs font-medium bg-emerald-700 hover:bg-emerald-600 text-white rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    Start Self-Play
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.currentTarget.blur();
+                    setSelectedRunId(null);
+                    onStartBot(true);
+                  }}
+                  className="px-3 py-1.5 text-xs font-medium bg-zinc-800 hover:bg-zinc-700 text-zinc-100 border border-zinc-700 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  Fresh Seed
+                </button>
+              </div>
+
+              {botActive && currentGoal && (
+                <p className="text-xs text-zinc-300">
+                  Goal: <span className="text-zinc-100 font-medium">{currentGoal}</span>
+                </p>
+              )}
+            </div>
+
+            {displayedRun ? (
+              <div className="border-t border-zinc-800 pt-3 space-y-3">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="text-xs font-semibold">
+                      {displayedRun.status === 'running' && (
+                        <span className="text-amber-300">Status: Running live</span>
+                      )}
+                      {displayedRun.status === 'completed' && (
+                        <span className="text-emerald-400">
+                          Status: {displayedRun.victory ? 'Completed · Victory' : 'Completed'}
+                        </span>
+                      )}
+                      {displayedRun.status === 'failed' && (
+                        <span className="text-red-400">Status: Failed</span>
+                      )}
+                      {displayedRun.status === 'stopped' && (
+                        <span className="text-zinc-300">Status: Stopped</span>
+                      )}
+                    </div>
+                    <p className="text-[11px] text-zinc-400 font-mono tabular-nums mt-0.5">
+                      Seed {displayedRun.seed} · Turns {displayedRun.endTurn} · {displayedRun.finalPct.toFixed(1)}% ·{' '}
+                      {(displayedRun.durationMs / 1000).toFixed(1)}s
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => downloadRunJson(displayedRun)}
+                    className="px-2.5 py-1 text-[11px] font-medium bg-zinc-800 hover:bg-zinc-700 text-zinc-200 border border-zinc-700 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    Export JSON
+                  </button>
+                </div>
+
+                {displayedRun.failureReason && !displayedRun.victory && (
+                  <p className="text-xs text-zinc-400">{displayedRun.failureReason}</p>
+                )}
+
+                {displayedRun.milestones.length > 0 && (
+                  <div className="border-t border-zinc-800/80 pt-2.5">
+                    <h4 className="text-xs font-semibold text-zinc-300 mb-1.5">Recorded Milestones</h4>
+                    <div className="space-y-1">
+                      {displayedRun.milestones.map((m, idx) => (
+                        <div key={idx} className="text-xs font-mono tabular-nums text-zinc-300 flex items-center justify-between gap-2">
+                          <span className="truncate">{m.label}</span>
+                          <span className="text-zinc-500 shrink-0">
+                            T{m.turn} R{m.roomId}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                <div className="border-t border-zinc-800/80 pt-2.5">
+                  <div className="flex items-center justify-between mb-1.5">
+                    <h4 className="text-xs font-semibold text-zinc-300">Recorded Command Log</h4>
+                    <span className="text-[11px] font-mono tabular-nums text-zinc-500">
+                      {displayedRun.steps.length} steps
+                    </span>
+                  </div>
+                  <div className="max-h-56 overflow-y-auto space-y-2 pr-1">
+                    {[...displayedRun.steps].reverse().map((st) => (
+                      <div key={st.step} className="text-xs border-b border-zinc-800/60 pb-1.5">
+                        <div className="flex items-center justify-between gap-2 font-mono tabular-nums">
+                          <span className="text-zinc-100 font-medium truncate">
+                            #{st.step} &gt; {st.command}
+                          </span>
+                          <span className="text-zinc-500 text-[11px] shrink-0">
+                            T{st.turn} R{st.roomId}
+                          </span>
+                        </div>
+                        <div className="text-[11px] text-zinc-400 truncate mt-0.5">{st.goal}</div>
+                        {st.response && (
+                          <div className="text-[11px] text-zinc-500 line-clamp-2 mt-0.5">{st.response}</div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <p className="text-xs text-zinc-400 border-t border-zinc-800 pt-3">
+                Press Start Self-Play to watch the bot type real Inglish commands on the Spectrum viewport and record whether the quest completes end-to-end.
+              </p>
+            )}
+
+            {pastRuns.length > 0 && (
+              <div className="border-t border-zinc-800 pt-3">
+                <h4 className="text-xs font-semibold text-zinc-300 mb-2">Session Recordings</h4>
+                <div className="divide-y divide-zinc-800/70">
+                  {pastRuns.map((run) => {
+                    const selected = displayedRun?.id === run.id;
+                    return (
+                      <button
+                        key={run.id}
+                        type="button"
+                        onClick={() => setSelectedRunId(run.id)}
+                        className={`w-full py-2 px-2 text-left text-xs flex items-center justify-between gap-2 rounded transition-colors cursor-pointer ${
+                          selected ? 'bg-zinc-800/80 text-zinc-100' : 'text-zinc-300 hover:bg-zinc-800/40'
+                        }`}
+                      >
+                        <div className="min-w-0">
+                          <div className="font-mono tabular-nums truncate">
+                            Seed {run.seed} · {run.endTurn} turns
+                          </div>
+                          <div className="text-[11px] text-zinc-400 truncate">
+                            {run.victory ? 'Victory Completed' : run.status === 'stopped' ? 'Stopped' : 'Incomplete'} ·{' '}
+                            {run.finalPct.toFixed(1)}%
+                          </div>
+                        </div>
+                        <span
+                          className={`font-mono tabular-nums text-[11px] shrink-0 ${
+                            run.victory ? 'text-emerald-400' : 'text-zinc-400'
+                          }`}
+                        >
+                          {run.victory ? 'WIN' : run.status.toUpperCase()}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
             )}
           </div>
         )}

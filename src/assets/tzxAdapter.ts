@@ -169,43 +169,69 @@ export function extractHobbitFromTape(buffer: ArrayBuffer, sourceName = 'The Hob
   const fontBitmap = fontStart >= 0 && fontStart + 768 <= mem.length ? mem.slice(fontStart, fontStart + 768) : null;
 
   // 2. Decode packed dictionary ($6000 26-letter index, entries at $6040..$67AC)
-  const decodeWordAt = (addr: number): { word: string; nextAddr: number; b0: number; b1: number } => {
-    if (addr < 0x6040 || addr >= 0x67b0) {
-      return { word: '', nextAddr: addr + 1, b0: 0, b1: 0 };
+  const decodeWordAt = (
+    addr: number
+  ): { word: string; nextAddr: number; b0: number; b1: number; synOffset: number | null } => {
+    if (addr < 0x6040 || addr > 0x67af) {
+      return { word: '', nextAddr: addr + 1, b0: 0, b1: 0, synOffset: null };
     }
     const b0 = r8(addr);
     const b1 = r8(addr + 1);
-    let p = addr;
-    let b = 0;
-    let out = '';
-    for (let i = 0; i < 32; i++) {
-      const val = r8(p);
+    const c0 = b0 & 0x1f;
+    if (c0 === 0) {
+      return { word: '', nextAddr: addr + 1, b0, b1, synOffset: null };
+    }
+
+    let p = addr + 1;
+    let out = String.fromCharCode(64 + c0);
+    const c1 = b1 & 0x1f;
+
+    // 1-letter word (e.g. A, D, L, N, S)
+    if (c1 === 0) {
+      const b2 = r8(p + 1);
+      if ((b2 & 0x40) !== 0) {
+        const synOffset = r16(p + 2) & 0x0fff;
+        return { word: out, nextAddr: p + 4, b0, b1, synOffset };
+      }
+      return { word: out, nextAddr: p + 2, b0, b1, synOffset: null };
+    }
+
+    out += String.fromCharCode(64 + c1);
+    p++;
+
+    // Pure 2-letter word with no class bits on b0/b1 (e.g. IT, IN, IS, IF)
+    if ((b1 & 0x80) !== 0 && (b0 & 0x60) === 0 && (b1 & 0x60) === 0) {
+      return { word: out, nextAddr: p, b0, b1, synOffset: null };
+    }
+
+    for (let i = 0; i < 30 && p <= 0x67b5; i++) {
+      const val = r8(p++);
       const ch = val & 0x1f;
-      if (ch === 0) {
-        p++;
+      if (ch > 0) {
+        out += String.fromCharCode(64 + ch);
+      }
+      if ((val & 0x80) !== 0) {
+        // Bit 6 on terminator byte indicates a 2-byte canonical word offset follows
+        if ((val & 0x40) !== 0) {
+          const synOffset = r16(p) & 0x0fff;
+          return { word: out, nextAddr: p + 2, b0, b1, synOffset };
+        }
         break;
       }
-      b++;
-      out += String.fromCharCode(64 + ch);
-      const bit7 = (val & 0x80) !== 0;
-      p++;
-      if (!bit7) continue;
-      if (b === 2) continue;
-      if (b === 3 && (r8(p - 2) & 0x80) !== 0) continue;
-      break;
     }
-    return { word: out, nextAddr: p, b0, b1 };
+    return { word: out, nextAddr: p, b0, b1, synOffset: null };
   };
 
   const dictionary: DictionaryEntry[] = [];
   const wordByOffset = new Map<number, DictionaryEntry>();
+  const pendingSynonyms: Array<{ entry: DictionaryEntry; synOffset: number }> = [];
   let dictPtr = 0x6040;
-  while (dictPtr < 0x67ac) {
+  while (dictPtr <= 0x67ac) {
     if (r8(dictPtr) === 0) {
       dictPtr++;
       continue;
     }
-    const { word, nextAddr, b0, b1 } = decodeWordAt(dictPtr);
+    const { word, nextAddr, b0, b1, synOffset } = decodeWordAt(dictPtr);
     if (word.length > 0) {
       const rawClassByte = (((b0 << 1) & 0xff) & 0xc0) | ((b1 >>> 1) & 0x30);
       const wordClass = (rawClassByte >> 4) as WordClass;
@@ -218,8 +244,19 @@ export function extractHobbitFromTape(buffer: ArrayBuffer, sourceName = 'The Hob
       };
       dictionary.push(entry);
       wordByOffset.set(entry.offset, entry);
+      if (synOffset !== null) {
+        pendingSynonyms.push({ entry, synOffset });
+      }
     }
     dictPtr = Math.max(dictPtr + 1, nextAddr);
+  }
+
+  for (const { entry, synOffset } of pendingSynonyms) {
+    const target = wordByOffset.get(synOffset);
+    if (target) {
+      entry.canonical = target.word;
+      entry.wordClass = target.wordClass;
+    }
   }
 
   // Ensure standard single-letter/common Inglish abbreviations and parser tokens exist
