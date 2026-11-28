@@ -1,0 +1,6 @@
+{
+  "name": "The Hobbit (1982 ZX Spectrum v1.2)",
+  "description": "Playable replica of Melbourne House's 1982 ZX Spectrum classic The Hobbit (v1.2), featuring live vector + flood-fill graphics, Inglish parser, and autonomous Animaction NPC simulation.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}
