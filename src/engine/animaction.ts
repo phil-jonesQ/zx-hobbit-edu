@@ -145,6 +145,14 @@ export function stepWorldTurn(state: WorldState): { messages: string[]; redrawPi
 
     // Gandalf (0x3E = 62): roams around, opens closed doors, helps in combat
     if (npc.id === 62) {
+      // Rescue Bilbo if trapped in Elvenking's dungeon (R31) when nearby
+      const door8 = state.objectMap.get(8);
+      if (state.currentRoomId === 31 && (npcRoomId === 30 || npcRoomId === 32) && door8 && !door8.flags.openOrSit) {
+        door8.flags.locked = false;
+        door8.flags.openOrSit = true;
+        playerMessages.push('You hear Gandalf tap the red door from outside, and it swings open!');
+        continue;
+      }
       // Check if an enemy is in the same room -> Gandalf strikes!
       const enemy = state.objects.find(
         (o) =>
@@ -172,23 +180,33 @@ export function stepWorldTurn(state: WorldState): { messages: string[]; redrawPi
       continue;
     }
 
-    // Butler (0x42 = 66): drinks wine in Loc 32, falls asleep and drops red key
-    if (npc.id === 66) {
-      if (npc.flags.openOrSit && state.prng.next() < 0.35) {
-        npc.flags.openOrSit = false; // Falls asleep!
-        const redKey = state.objectMap.get(15);
-        if (redKey && redKey.containerId === npc.id) {
-          redKey.containerId = 0xff;
-          redKey.locations = [npcRoomId];
-        }
-        logEvent('The butler drinks deeply of the wine and falls fast asleep!');
-      }
-      continue;
-    }
-
     const playerInvisible = Boolean(
       state.objectMap.get(16)?.containerId === 0 && state.objectMap.get(16)?.customState?.worn
     );
+
+    // Butler (0x42 = 66): guards wine cellar (Loc 32), drinks wine and falls asleep when player reaches Elvenking's Halls
+    if (npc.id === 66) {
+      const playerNearHalls = [28, 30, 31, 32].includes(state.currentRoomId);
+      const wine = state.objectMap.get(20);
+      const wineAvailable = wine && getEntityRoomId(state, 20) === npcRoomId;
+      if (npc.flags.openOrSit && playerNearHalls && wineAvailable) {
+        if (state.currentRoomId === 32 && !playerInvisible && state.prng.next() < 0.3) {
+          logEvent('The butler spots you in the cellar and shouts: "Thief! Guards!"');
+          continue;
+        }
+        const drinkChance = state.currentRoomId === 32 ? 0.65 : 0.35;
+        if (state.prng.next() < drinkChance) {
+          npc.flags.openOrSit = false; // Falls asleep!
+          const redKey = state.objectMap.get(15);
+          if (redKey && redKey.containerId === npc.id) {
+            redKey.containerId = 0xff;
+            redKey.locations = [npcRoomId];
+          }
+          logEvent('The butler drinks deeply of the Elvenking\'s wine and falls fast asleep, dropping a red key!');
+        }
+      }
+      continue;
+    }
 
     // Gollum (0x44 = 68): lurks in Loc 17, mutters or attacks if Bilbo is visible
     if (npc.id === 68) {
@@ -297,10 +315,142 @@ export function stepWorldTurn(state: WorldState): { messages: string[]; redrawPi
       continue;
     }
 
-    if (npc.id === 64 || npc.id === 70) {
-      if (state.prng.next() < 0.2) {
+    // Wood Elf (0x40 = 64): patrols R28 <-> R30 through Magic Door (#13), captures visible intruders into R31 behind Red Door (#8)
+    if (npc.id === 64) {
+      const door8 = state.objectMap.get(8);
+      const door13 = state.objectMap.get(13);
+
+      const playerInBarrel = state.objectMap.get(state.playerId)?.sittingOnId === 19;
+      // If in same room as Bilbo
+      if (npcRoomId === state.currentRoomId && [28, 30, 32].includes(npcRoomId)) {
+        if (playerInvisible || playerInBarrel) {
+          if (state.prng.next() < 0.6 && !playerInBarrel) {
+            logEvent('The wood elf glances around suspiciously, then walks past your invisible form.');
+          }
+          // Patrol through Magic Door (#13), leaving it briefly open so invisible Bilbo can slip into Elvenking's Halls!
+          if (npcRoomId === 28 && door13) {
+            door13.flags.openOrSit = true;
+            door13.customState = { ...(door13.customState ?? {}), autoCloseTurns: 3 };
+            moveObjectAndContentsToRoom(state, npc.id, 30);
+            logEvent('The wood elf chants softly; the magic door swings open and he steps through into the great halls.', 28);
+            continue;
+          }
+          if (npcRoomId === 30 && door13) {
+            door13.flags.openOrSit = true;
+            door13.customState = { ...(door13.customState ?? {}), autoCloseTurns: 3 };
+          }
+        } else {
+          // Visible Bilbo gets captured and thrown into Room 31 dungeon!
+          moveObjectAndContentsToRoom(state, state.playerId, 31);
+          const thorin = state.objectMap.get(63);
+          if (thorin && !thorin.flags.brokenOrDead && getEntityRoomId(state, 63) === npcRoomId) {
+            moveObjectAndContentsToRoom(state, 63, 31);
+          }
+          if (door8) {
+            door8.flags.openOrSit = false;
+            door8.flags.locked = true;
+          }
+          moveObjectAndContentsToRoom(state, npc.id, 30);
+          playerMessages.push('The wood elf seizes you and locks you in the Elvenking\'s dark dungeon!');
+          redrawPicture = true;
+          continue;
+        }
+      }
+
+      // If Bilbo is imprisoned in R31, Wood Elf occasionally inspects & unlocks Red Door briefly (prevents soft-lock)
+      if (state.currentRoomId === 31 && door8 && !door8.flags.openOrSit && state.prng.next() < 0.45) {
+        moveObjectAndContentsToRoom(state, npc.id, 30);
+        door8.flags.locked = false;
+        door8.flags.openOrSit = true;
+        door8.customState = { ...(door8.customState ?? {}), autoCloseTurns: 2 };
+        playerMessages.push('The wood elf unlocks the red door from outside to check the dungeon!');
+        continue;
+      }
+
+      // Patrol between R28 and R30 through Magic Door (#13)
+      if ((npcRoomId === 28 || npcRoomId === 30 || npcRoomId === 32) && state.prng.next() < 0.65) {
+        const dest = npcRoomId === 28 ? 30 : npcRoomId === 30 ? (state.prng.next() < 0.7 ? 28 : 32) : 30;
+        if ((npcRoomId === 28 || dest === 28) && door13) {
+          door13.flags.openOrSit = true;
+          door13.customState = { ...(door13.customState ?? {}), autoCloseTurns: 3 };
+        }
+        moveObjectAndContentsToRoom(state, npc.id, dest);
+        if (npcRoomId === 28 && dest === 30) {
+          logEvent('The wood elf opens the magic door and enters the great halls.', npcRoomId);
+        } else if (npcRoomId === 30 && dest === 28) {
+          logEvent('The wood elf steps out through the magic door into the clearing.', npcRoomId);
+        }
+        continue;
+      }
+
+      // Return to Elvish clearing if outside Elvenking's domain
+      if (![28, 30, 31, 32].includes(npcRoomId)) {
+        const step = findNextOpenStep(state, npcRoomId, 28);
+        if (step !== null) {
+          moveObjectAndContentsToRoom(state, npc.id, step);
+        }
+      }
+      continue;
+    }
+
+    if (npc.id === 70) {
+      if (state.prng.next() < 0.15) {
         wanderRandomExit(state, npc.id, logEvent);
       }
+    }
+  }
+
+  // Tick auto-close timers on Magic Door (#13) and Red Door (#8)
+  for (const doorId of [13, 8]) {
+    const door = state.objectMap.get(doorId);
+    const turnsLeft = door?.customState?.autoCloseTurns;
+    if (door && typeof turnsLeft === 'number') {
+      if (turnsLeft <= 1) {
+        door.flags.openOrSit = false;
+        if (doorId === 8) door.flags.locked = true;
+        delete door.customState!.autoCloseTurns;
+        const doorInView = door.locations.includes(state.currentRoomId) && isLocationLit(state, state.currentRoomId);
+        if (doorInView) {
+          playerMessages.push(`The ${formatObjectName(door)} swings shut.`);
+        }
+      } else {
+        door.customState!.autoCloseTurns = turnsLeft - 1;
+      }
+    }
+  }
+
+  // Mirkwood Giant Black Spiders encounter in Rooms 26 & 27 while Web (#7) remains intact
+  const spiderWeb = state.objectMap.get(7);
+  const playerObj = state.objectMap.get(state.playerId);
+  const ringInvisible = Boolean(
+    state.objectMap.get(16)?.containerId === 0 && state.objectMap.get(16)?.customState?.worn
+  );
+  if (
+    spiderWeb &&
+    !spiderWeb.flags.brokenOrDead &&
+    playerObj &&
+    !playerObj.flags.brokenOrDead &&
+    (state.currentRoomId === 26 || state.currentRoomId === 27)
+  ) {
+    const roll = state.prng.next();
+    if (ringInvisible) {
+      if (roll < 0.45) {
+        playerMessages.push('Giant black spiders descend on silk threads around you, hiss blindly, and retreat into the canopy.');
+      }
+    } else if (playerObj.tiedToId !== 7 && roll < 0.45) {
+      playerObj.tiedToId = 7;
+      playerMessages.push('A giant black spider drops from the branches and binds you in sticky webs!');
+    } else if (roll < 0.78) {
+      const hasSting = state.objectMap.get(14)?.containerId === 0;
+      attackPlayer(
+        state,
+        spiderWeb,
+        'A giant black spider lunges down out of the tangled webs!',
+        (msg) => playerMessages.push(msg),
+        hasSting ? 26 : 48,
+        6,
+        12
+      );
     }
   }
 

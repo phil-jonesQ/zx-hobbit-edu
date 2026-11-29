@@ -238,7 +238,20 @@ export function moveObjectAndContentsToRoom(
   if (objId === state.playerId) {
     state.currentRoomId = targetRoomId;
     const loc = state.locationMap.get(targetRoomId);
-    if (loc && (loc.isMilestone || targetRoomId === 41 || targetRoomId === 17 || targetRoomId === 9 || targetRoomId === 13 || targetRoomId === 32 || targetRoomId === 35)) {
+    if (
+      loc &&
+      (loc.isMilestone ||
+        targetRoomId === 41 ||
+        targetRoomId === 17 ||
+        targetRoomId === 9 ||
+        targetRoomId === 13 ||
+        targetRoomId === 26 ||
+        targetRoomId === 28 ||
+        targetRoomId === 30 ||
+        targetRoomId === 32 ||
+        targetRoomId === 33 ||
+        targetRoomId === 35)
+    ) {
       state.visitedMilestones.add(targetRoomId);
     }
   }

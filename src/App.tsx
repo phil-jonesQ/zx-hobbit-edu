@@ -195,6 +195,18 @@ export default function App() {
       if (ws.objectMap.get(41)?.containerId === 0) {
         addMilestone(nextMilestones, 'boat', 'Recovered Wooden Boat');
       }
+      if (ws.objectMap.get(7)?.flags.brokenOrDead || ws.visitedMilestones.has(26)) {
+        addMilestone(nextMilestones, 'spiders', 'Confronted Mirkwood Spiders');
+      }
+      if (ws.visitedMilestones.has(30) || ws.visitedMilestones.has(32)) {
+        addMilestone(nextMilestones, 'elvenking', "Slipped into Elvenking's Wine Cellar");
+      }
+      if (ws.objectMap.get(66) && !ws.objectMap.get(66)!.flags.openOrSit && (ws.visitedMilestones.has(30) || ws.visitedMilestones.has(32))) {
+        addMilestone(nextMilestones, 'butler', 'Butler Fell Asleep (Red Key Dropped)');
+      }
+      if (ws.visitedMilestones.has(33)) {
+        addMilestone(nextMilestones, 'barrel', 'Barrel Escape down Forest River');
+      }
       if (ws.objectMap.get(70)?.customState?.followingId === 0) {
         addMilestone(nextMilestones, 'bard', 'Recruited Bard');
       }

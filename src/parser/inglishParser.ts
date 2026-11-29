@@ -334,14 +334,54 @@ export class InglishParser {
     const verb = core[verbIdx].canonical ?? core[verbIdx].upper;
     const rest = core.slice(verbIdx + 1);
 
-    // Check verb + direction (e.g. "GO EAST", "WALK NORTHEAST", "CLIMB UP")
+    // Check bare LEAVE -> EXIT
+    if (verb === 'LEAVE' && rest.length === 0) {
+      return {
+        ok: true,
+        clauses: [
+          {
+            actorId,
+            actorName,
+            verb: 'EXIT',
+            adverb,
+            direction: null,
+            preposition1: null,
+            noun1: null,
+            preposition2: null,
+            noun2: null,
+            rawText,
+          },
+        ],
+      };
+    }
+
+    // Check verb + direction (e.g. "GO EAST", "WALK NORTHEAST", "CLIMB UP", "CLIMB OUT", "GET OUT")
     if (
       rest.length === 1 &&
       (this.hasClass(rest[0].entry, WordClass.Direction) || DIRECTION_MAP[rest[0].canonical ?? rest[0].upper]) &&
-      ['GO', 'WALK', 'MOVE', 'RUN', 'CLIMB', 'SWIM', 'CROSS', 'ENTER', 'EXIT'].includes(verb)
+      ['GO', 'WALK', 'MOVE', 'RUN', 'CLIMB', 'SWIM', 'CROSS', 'ENTER', 'EXIT', 'TAKE', 'LEAVE'].includes(verb)
     ) {
       const dir = rest[0].canonical ?? rest[0].upper;
-      if (verb === 'GO' || verb === 'WALK' || verb === 'MOVE' || verb === 'RUN') {
+      if ((verb === 'CLIMB' || verb === 'EXIT' || verb === 'TAKE' || verb === 'LEAVE') && dir === 'OUT') {
+        return {
+          ok: true,
+          clauses: [
+            {
+              actorId,
+              actorName,
+              verb: 'EXIT',
+              adverb,
+              direction: null,
+              preposition1: null,
+              noun1: null,
+              preposition2: null,
+              noun2: null,
+              rawText,
+            },
+          ],
+        };
+      }
+      if (verb === 'GO' || verb === 'WALK' || verb === 'MOVE' || verb === 'RUN' || verb === 'CLIMB') {
         return {
           ok: true,
           clauses: [
@@ -388,13 +428,20 @@ export class InglishParser {
     const noun1 = this.parseNounPhrase(noun1Tokens);
     const noun2 = this.parseNounPhrase(noun2Tokens);
 
+    const normalizedVerb =
+      verb === 'TAKE' && noun1 && (preposition1 === 'IN' || preposition1 === 'INTO' || preposition1 === 'ON' || preposition1 === 'ONTO')
+        ? 'CLIMB'
+        : verb === 'LEAVE'
+          ? 'EXIT'
+          : verb;
+
     return {
       ok: true,
       clauses: [
         {
           actorId,
           actorName,
-          verb,
+          verb: normalizedVerb,
           adverb,
           direction: null,
           preposition1,
@@ -476,11 +523,25 @@ export function resolveNounInScope(
     if (player) return { kind: 'object', object: player };
   }
 
+  const wordMatches = (upperWords: string[], token: string): boolean =>
+    upperWords.includes(token) ||
+    upperWords.includes(token + 'S') ||
+    (token.endsWith('S') && upperWords.includes(token.slice(0, -1)));
+
   const matchesPhrase = (words: string[]): number => {
     const upperWords = words.map((w) => w.toUpperCase());
-    if (!upperWords.includes(targetNoun)) return 0;
+    if (targetNoun === 'TRAPDOOR') {
+      if (upperWords.includes('DOOR') && upperWords.includes('TRAP')) {
+        for (const adj of targetAdjs) {
+          if (!wordMatches(upperWords, adj)) return 0;
+        }
+        return 2 + targetAdjs.length;
+      }
+      return 0;
+    }
+    if (!wordMatches(upperWords, targetNoun)) return 0;
     for (const adj of targetAdjs) {
-      if (!upperWords.includes(adj)) return 0;
+      if (!wordMatches(upperWords, adj)) return 0;
     }
     // Higher score if exact match on primary noun & more adjectives matched
     return 1 + targetAdjs.length;

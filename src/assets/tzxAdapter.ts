@@ -326,6 +326,14 @@ export function extractHobbitFromTape(buffer: ArrayBuffer, sourceName = 'The Hob
   ensureWord('RUN', WordClass.Verb);
   ensureWord('DIG', WordClass.Verb);
   ensureWord('ABOUT', WordClass.Preposition);
+  ensureWord('TRAPDOOR', WordClass.Noun);
+  ensureWord('SPIDERS', WordClass.Noun, 'SPIDER');
+  ensureWord('ELVES', WordClass.Noun, 'ELF');
+  ensureWord('GOBLINS', WordClass.Noun, 'GOBLIN');
+  ensureWord('TROLLS', WordClass.Noun, 'TROLL');
+  ensureWord('BARRELS', WordClass.Noun, 'BARREL');
+  ensureWord('KEYS', WordClass.Noun, 'KEY');
+  ensureWord('MYSELF', WordClass.Pronoun, 'YOU');
 
   // 3. Message Decoder ($72DE algorithm)
   const decodeMessage = (addr: number): string => {
@@ -474,7 +482,7 @@ export function extractHobbitFromTape(buffer: ArrayBuffer, sourceName = 'The Hob
     const rawFlags = r8(addr + 7);
 
     const flags: ObjectFlags = {
-      visible: (rawFlags & 0x80) !== 0,
+      visible: (rawFlags & 0x80) !== 0 || id === 66,
       isCharacter: (rawFlags & 0x40) !== 0,
       openOrSit: (rawFlags & 0x20) !== 0,
       lightSource: (rawFlags & 0x10) !== 0,

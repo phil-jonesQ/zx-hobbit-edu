@@ -82,9 +82,10 @@ function isEdgeTraversable(state: WorldState, ex: ExitData, fromRoomId: number):
     return false;
   }
 
-  // Skip impenetrable Magic Door (#13); allow Goblin Door (#17) when escaping Room 13
+  // Skip impenetrable Magic Door (#13) unless open (checked above); allow Goblin Door (#17) when escaping Room 13; allow Red Door (#8) when escaping Room 31
   if (gate.id === 13) return false;
   if (gate.id === 17 && fromRoomId !== 13) return false;
+  if (gate.id === 8 && fromRoomId !== 31) return false;
   return true;
 }
 
@@ -145,9 +146,13 @@ function commandForExit(
           ? 'GREEN DOOR'
           : gate.id === 1
             ? 'ROCK DOOR'
-            : gate.id === 39
-              ? 'PORTCULLIS'
-              : gateName;
+            : gate.id === 7
+              ? 'WEB'
+              : gate.id === 12
+                ? 'TRAPDOOR'
+                : gate.id === 39
+                  ? 'PORTCULLIS'
+                  : gateName;
       if (gate.nameWords.includes('WEB')) {
         return { kind: 'command', goal, command: `CUT ${humanStyle ? shortGate : gateName} WITH SWORD` };
       }
@@ -192,8 +197,8 @@ export function decideNextBotCommand(
     };
   }
 
-  if (state.turnCount >= 260) {
-    return { kind: 'stop', victory: false, reason: 'Exceeded 260-turn safety limit.' };
+  if (state.turnCount >= 320) {
+    return { kind: 'stop', victory: false, reason: 'Exceeded 320-turn safety limit.' };
   }
 
   if (state.currentRoomId === 47) {
@@ -267,6 +272,42 @@ export function decideNextBotCommand(
 
   const hasRing = ring?.containerId === 0;
   const ringWorn = Boolean(hasRing && ring?.customState?.worn);
+  const playerObj = state.objectMap.get(state.playerId);
+
+  // If entangled by Mirkwood Giant Spiders (#7), immediately cut free!
+  if (playerObj?.tiedToId === 7) {
+    return {
+      kind: 'command',
+      goal: 'Slashing free from giant spider webs',
+      command: sword?.containerId === 0 ? 'CUT WEB WITH SWORD' : 'CUT WEB',
+    };
+  }
+
+  // If inside barrel in Forest River (Room 33), climb out!
+  if (room === 33 && playerObj?.sittingOnId === 19) {
+    return {
+      kind: 'command',
+      goal: 'Climbing out of barrel onto Forest River bank',
+      command: 'EXIT',
+    };
+  }
+
+  // If imprisoned in Elvenking's Dungeon (Room 31), put on Ring & slip out when Red Door opens
+  if (room === 31) {
+    if (hasRing && !ringWorn) {
+      return {
+        kind: 'command',
+        goal: 'Slipping on Ring inside dungeon',
+        command: humanStyle ? 'WEAR RING' : 'WEAR VALUABLE GOLDEN RING',
+      };
+    }
+    const door8 = state.objectMap.get(8);
+    if (door8?.flags.openOrSit) {
+      const ex = findNextStepTo(state, 30) ?? findNextStepTo(state, 32);
+      if (ex) return commandForExit(state, "Escaping Elvenking's dungeon", ex, humanStyle);
+    }
+    return { kind: 'command', goal: 'Waiting for Red Door to open', command: 'WAIT' };
+  }
 
   // If a wandering Warg (#67) is in the room while visible and holding the sword, defeat it quickly
   const warg = state.objectMap.get(67);
@@ -407,14 +448,98 @@ export function decideNextBotCommand(
     }
   }
 
-  // Phase 3: Retrieve Wooden Boat (#41) from Black River (Room 66) if needed to reach Bard / Lonely Mountain
+  // Phase 3: Cross Black River, confront Mirkwood Spiders (Room 26), sneak past Wood Elf (Room 28 -> 30 -> 32), & Barrel Escape!
+  const hasBoat = Boolean(
+    boat && (boat.containerId === 0 || playerObj?.sittingOnId === 41)
+  );
+  const spiderWeb = state.objectMap.get(7);
+  const barrelEscaped = state.visitedMilestones.has(33) || state.visitedMilestones.has(35);
+
+  if (smaugAlive && !hasTreasure && !barrelEscaped) {
+    // Retrieve Wooden Boat (#41) at Black River (Room 66) if needed to cross into Mirkwood
+    if (!hasBoat && boat && findNextStepTo(state, 26) === null) {
+      const boatRoom = getEntityRoomId(state, 41);
+      if (boatRoom === 67) {
+        if (room !== 66) {
+          const ex = findNextStepTo(state, 66);
+          if (ex) return commandForExit(state, 'Going to Black River bank for Boat', ex, humanStyle);
+        } else {
+          return { kind: 'command', goal: 'Pulling Wooden Boat across Black River', command: 'PULL BOAT' };
+        }
+      } else if (room !== boatRoom) {
+        const ex = findNextStepTo(state, boatRoom);
+        if (ex) return commandForExit(state, 'Retrieving Wooden Boat', ex, humanStyle);
+      } else {
+        return {
+          kind: 'command',
+          goal: 'Taking Wooden Boat',
+          command: humanStyle ? 'GET BOAT' : 'TAKE WOODEN BOAT',
+        };
+      }
+    }
+
+    // Cut Spider Web & enter Mirkwood Spider Lair (Room 26)
+    if ((spiderWeb && !spiderWeb.flags.brokenOrDead) || !state.visitedMilestones.has(26)) {
+      if (room !== 26) {
+        const ex = findNextStepTo(state, 26);
+        if (ex) return commandForExit(state, 'Cutting through Mirkwood Spider webs', ex, humanStyle);
+      }
+    }
+
+    // Execute Elvenking's Wine Cellar & Barrel Escape (Room 32 -> 33)
+    if (room === 32) {
+      const wine = state.objectMap.get(20);
+      const trapDoor = state.objectMap.get(12);
+      if (wine && wine.containerId === 19) {
+        return {
+          kind: 'command',
+          goal: 'Emptying wine barrel & drowsing the Butler',
+          command: 'EMPTY BARREL',
+        };
+      }
+      if (trapDoor && !trapDoor.flags.openOrSit) {
+        return {
+          kind: 'command',
+          goal: 'Opening cellar trapdoor above Forest River',
+          command: humanStyle ? 'OPEN TRAPDOOR' : 'OPEN LARGE TRAP DOOR',
+        };
+      }
+      if (playerObj?.sittingOnId !== 19) {
+        return {
+          kind: 'command',
+          goal: 'Climbing into empty wine barrel',
+          command: humanStyle ? 'CLIMB BARREL' : 'CLIMB IN BARREL',
+        };
+      }
+      return {
+        kind: 'command',
+        goal: 'Riding barrel down trapdoor into Forest River!',
+        command: humanStyle ? 'D' : 'DOWN',
+      };
+    }
+
+    // Reach Room 32 (waiting at Room 28 if Magic Door #13 is momentarily closed)
+    const exToCellar = findNextStepTo(state, 32);
+    if (exToCellar) {
+      return commandForExit(state, "Sneaking into Elvenking's Wine Cellar", exToCellar, humanStyle);
+    }
+    if (room !== 28) {
+      const exToClearing = findNextStepTo(state, 28);
+      if (exToClearing) return commandForExit(state, 'Approaching Elvish clearing & Wood Elf', exToClearing, humanStyle);
+    } else {
+      return {
+        kind: 'command',
+        goal: 'Waiting invisibly for Wood Elf to open Magic Door',
+        command: 'WAIT',
+      };
+    }
+  }
+
+  // Fallback Boat retrieval if Bard or Smaug unreachable directly
   const bardFollowing = bard?.customState?.followingId === 0;
   const bardRoomNow = bard && !bard.flags.brokenOrDead ? getEntityRoomId(state, 70) : 41;
   const phaseTargetRoom = smaugAlive && !bardFollowing ? bardRoomNow : 41;
   const canReachTargetNow = room === phaseTargetRoom || findNextStepTo(state, phaseTargetRoom) !== null;
-  const hasBoat = Boolean(
-    boat && (boat.containerId === 0 || state.objectMap.get(0)?.sittingOnId === 41)
-  );
   if (smaugAlive && !hasTreasure && !canReachTargetNow && !hasBoat && boat) {
     const boatRoom = getEntityRoomId(state, 41);
     if (boatRoom === 67) {
