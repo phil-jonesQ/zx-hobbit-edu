@@ -27,6 +27,7 @@ export interface WorldState {
   moonLettersActive: boolean; // True if secret mountain exit was removed at startup
   moonLettersRevealed: boolean;
   visitedMilestones: Set<number>;
+  visitedRooms: Set<number>;
   gameOver: boolean;
   victory: boolean;
   paused: boolean;
@@ -91,6 +92,7 @@ export function createWorldState(db: GameDatabase, seed?: number): WorldState {
   locations.forEach((l) => locationMap.set(l.id, l));
 
   const visitedMilestones = new Set<number>([1]);
+  const visitedRooms = new Set<number>([1]);
 
   return {
     db,
@@ -108,6 +110,7 @@ export function createWorldState(db: GameDatabase, seed?: number): WorldState {
     moonLettersActive,
     moonLettersRevealed: false,
     visitedMilestones,
+    visitedRooms,
     gameOver: false,
     victory: false,
     paused: false,
@@ -237,6 +240,9 @@ export function moveObjectAndContentsToRoom(
 
   if (objId === state.playerId) {
     state.currentRoomId = targetRoomId;
+    if (targetRoomId > 0) {
+      state.visitedRooms.add(targetRoomId);
+    }
     const loc = state.locationMap.get(targetRoomId);
     if (
       loc &&

@@ -335,11 +335,42 @@ export function extractHobbitFromTape(buffer: ArrayBuffer, sourceName = 'The Hob
   ensureWord('KEYS', WordClass.Noun, 'KEY');
   ensureWord('MYSELF', WordClass.Pronoun, 'YOU');
 
-  // 3. Message Decoder ($72DE algorithm)
+  // 3. Z80 Compressed Word & Message Decoder ($72DE / $74B8 algorithm)
+  const decodeCompressedWord = (off: number, hiBits = 0x50): string => {
+    const startAddr = 0x6000 + (off & 0x0fff);
+    if (startAddr < 0x6040 || startAddr > 0x6bef) return '';
+    let hl = startAddr;
+    let charCount = 0;
+    let out = '';
+    for (let steps = 0; steps < 40 && hl <= 0x6bef; steps++) {
+      const val = r8(hl);
+      const ch = val & 0x1f;
+      if (ch === 0) break;
+      charCount++;
+      out += String.fromCharCode(0x60 + ch);
+      const bit7 = (val & 0x80) !== 0;
+      hl++;
+      if (!bit7) continue;
+      if (charCount === 2) continue;
+      if (charCount === 3 && (r8(hl - 2) & 0x80) !== 0) continue;
+      break;
+    }
+    if (hiBits === 0x40 && (r8(startAddr + 1) & 0x80) !== 0) {
+      const sufIdx = (r8(startAddr + 2) >> 5) & 7;
+      for (let k = 0; k < 4; k++) {
+        const sc = r8(0xb60f + sufIdx * 4 + k);
+        if (sc === 0) break;
+        if (sc === 0x08) out = out.slice(0, -1);
+        else out += String.fromCharCode(sc);
+      }
+    }
+    return out;
+  };
+
   const decodeMessage = (addr: number): string => {
     if (addr < 0x6000 || addr >= 0xf400) return '';
     let p = addr;
-    const parts: string[] = [];
+    let out = '';
     for (let steps = 0; steps < 256; steps++) {
       const b0 = r8(p++);
       if (b0 & 0x80) {
@@ -347,37 +378,36 @@ export function extractHobbitFromTape(buffer: ArrayBuffer, sourceName = 'The Hob
         const d = b0 & 0x7f;
         const hi = d & 0xf0;
         const off = ((d & 0x0f) << 8) | b1;
-        const w = decodeWordAt(0x6000 + off).word.toLowerCase();
-        if (w) parts.push(w);
+        const w = decodeCompressedWord(off, hi);
+        if (w) {
+          if (out && !out.endsWith(' ') && !out.endsWith('\n')) out += ' ';
+          out += w;
+        }
         if (hi === 0x20 || hi === 0x30 || hi === 0x60) break;
       } else if (b0 >= 0x60) {
         const idx = b0 - 0x60;
         const entry = r16(0xac31 + idx * 2);
         const off = entry & 0x0fff;
-        const w = decodeWordAt(0x6000 + off).word.toLowerCase();
-        if (w) parts.push(w);
-      } else if (b0 >= 0x20) {
-        const ch = String.fromCharCode(b0);
-        if (parts.length > 0 && /^[a-zA-Z]+$/.test(parts[parts.length - 1]) && ',.?!:;'.includes(ch)) {
-          parts[parts.length - 1] += ch;
-        } else {
-          parts.push(ch);
+        const w = decodeCompressedWord(off, 0x50);
+        if (w) {
+          if (out && !out.endsWith(' ') && !out.endsWith('\n')) out += ' ';
+          out += w;
         }
+      } else if (b0 >= 0x20) {
+        out += String.fromCharCode(b0).toLowerCase();
       } else {
-        if (b0 === 0x00) break;
-        if (b0 === 0x0d) parts.push('\n');
-        else if (b0 === 0x16) {
-          if (parts.length > 0) parts[parts.length - 1] += "'";
+        // Control codes 0x00 and >= 0x14 terminate the string via RET stub ($732B..$7352)
+        if (b0 === 0x00 || b0 >= 0x14) break;
+        if (b0 === 0x02) {
+          let disp = r8(p);
+          if (disp & 0x80) disp -= 256;
+          p += disp;
+        } else if (b0 === 0x0d) {
+          out += '\n';
         }
       }
     }
-    return parts
-      .join(' ')
-      .replace(/ \n /g, '\n')
-      .replace(/ ' /g, "'")
-      .replace(/' /g, "'")
-      .replace(/ +([,.?!:;])/g, '$1')
-      .trim();
+    return out.trim();
   };
 
   // 4. Graphics Table ($CC00 -> 22 vector drawings)
@@ -407,9 +437,9 @@ export function extractHobbitFromTape(buffer: ArrayBuffer, sourceName = 'The Hob
     });
   }
 
-  // 5. 80 Locations ($B8D0..$B96F)
+  // 5. Locations 1..79 ($B8D0..$B96F; index 0 is a void sentinel for impassable/special exits)
   const locations: LocationData[] = [];
-  for (let i = 0; i < 80; i++) {
+  for (let i = 1; i < 80; i++) {
     const ptr = r16(0xb8d0 + i * 2);
     const flags = r8(ptr);
     const lit = (flags & 0x80) !== 0;
@@ -420,8 +450,8 @@ export function extractHobbitFromTape(buffer: ArrayBuffer, sourceName = 'The Hob
     const nameWords: string[] = [];
     for (let k = 0; k < 3; k++) {
       const wOff = r16(ptr + 2 + k * 2) & 0x0fff;
-      if (wOff >= 0x40 && wOff < 0x7b0) {
-        const w = decodeWordAt(0x6000 + wOff).word;
+      if (wOff >= 0x40 && wOff < 0xbf0) {
+        const w = decodeCompressedWord(wOff).toUpperCase();
         if (w) nameWords.push(w);
       }
     }
@@ -438,17 +468,15 @@ export function extractHobbitFromTape(buffer: ArrayBuffer, sourceName = 'The Hob
     // Exits start at ptr+10: 3 bytes each (dir, gateObjId, targetRoom) until 0xFF
     const exits: ExitData[] = [];
     let ep = ptr + 10;
-    if (i > 0) {
-      for (let guard = 0; guard < 12; guard++) {
-        const dir = r8(ep);
-        if (dir === 0xff || dir === 0x00 || dir > 20) break;
-        const gateObjectId = r8(ep + 1);
-        const targetRoomId = r8(ep + 2);
-        if (targetRoomId < 80) {
-          exits.push({ direction: dir, gateObjectId, targetRoomId });
-        }
-        ep += 3;
+    for (let guard = 0; guard < 12; guard++) {
+      const dir = r8(ep);
+      if (dir === 0xff || dir === 0x00 || dir > 20) break;
+      const gateObjectId = r8(ep + 1);
+      const targetRoomId = r8(ep + 2);
+      if (targetRoomId < 80) {
+        exits.push({ direction: dir, gateObjectId, targetRoomId });
       }
+      ep += 3;
     }
 
     locations.push({
@@ -495,8 +523,8 @@ export function extractHobbitFromTape(buffer: ArrayBuffer, sourceName = 'The Hob
     const nameWords: string[] = [];
     for (let k = 0; k < 3; k++) {
       const wOff = r16(addr + 8 + k * 2) & 0x0fff;
-      if (wOff >= 0x40 && wOff < 0x7b0) {
-        const w = decodeWordAt(0x6000 + wOff).word;
+      if (wOff >= 0x40 && wOff < 0xbf0) {
+        const w = decodeCompressedWord(wOff).toUpperCase();
         if (w) nameWords.push(w);
       }
     }

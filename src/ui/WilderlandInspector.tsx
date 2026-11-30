@@ -1,8 +1,9 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { BotRunRecord, BotSpeed } from '../engine/selfPlayBot';
-import { formatLocationName, formatObjectName, getEntityRoomId, isLocationLit, WorldState } from '../engine/worldState';
+import { formatLocationName, formatObjectName, getEntityRoomId, WorldState } from '../engine/worldState';
 import { directionCodeToWord } from '../parser/inglishParser';
 import { ParserTestResult, runInglishParserUnitTests } from '../parser/inglishParser.test';
+import { InteractiveWorldMap } from './InteractiveWorldMap';
 
 export type InspectorTab = 'npcs' | 'map' | 'inventory' | 'parser' | 'bot';
 
@@ -33,6 +34,88 @@ function downloadRunJson(run: BotRunRecord): void {
   URL.revokeObjectURL(url);
 }
 
+function buildMapJson(world: WorldState): string {
+  const realRooms = world.locations.filter((loc) => loc.id > 0);
+  const payload = {
+    sourceName: world.db.sourceName,
+    seed: world.prng.initialSeed,
+    currentRoomId: world.currentRoomId,
+    moonLettersActive: world.moonLettersActive,
+    moonLettersRevealed: world.moonLettersRevealed,
+    roomCount: realRooms.length,
+    visitedMilestones: Array.from(world.visitedMilestones).sort((a, b) => a - b),
+    rooms: realRooms.map((loc) => ({
+      id: loc.id,
+      name: formatLocationName(loc),
+      nameWords: loc.nameWords,
+      description: loc.description,
+      lit: loc.lit,
+      isOutdoor: loc.isOutdoor,
+      isMilestone: loc.isMilestone,
+      graphicRoomId: loc.graphicRoomId ?? null,
+      exits: loc.exits.map((ex) => {
+        const isVoid = ex.targetRoomId === 0;
+        const target = !isVoid ? world.locationMap.get(ex.targetRoomId) : undefined;
+        const gate = ex.gateObjectId > 0 ? world.objectMap.get(ex.gateObjectId) : null;
+        return {
+          directionCode: ex.direction,
+          direction: directionCodeToWord(ex.direction),
+          targetRoomId: ex.targetRoomId,
+          targetRoomName: target ? formatLocationName(target) : null,
+          impassable: isVoid,
+          gateObjectId: ex.gateObjectId,
+          gateName: gate ? formatObjectName(gate) : null,
+          hiddenByMoonLetters: Boolean(ex.hiddenByMoonLetters),
+        };
+      }),
+    })),
+  };
+  return JSON.stringify(payload, null, 2);
+}
+
+function downloadMapJson(world: WorldState, json: string): void {
+  const blob = new Blob([json], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `hobbit-map-seed-${world.prng.initialSeed}.json`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+}
+
+async function copyTextToClipboard(text: string): Promise<boolean> {
+  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fall through to execCommand fallback for restricted iframe contexts
+    }
+  }
+  if (typeof document === 'undefined') return false;
+  const textarea = document.createElement('textarea');
+  textarea.value = text;
+  textarea.setAttribute('readonly', '');
+  textarea.style.position = 'fixed';
+  textarea.style.top = '-9999px';
+  textarea.style.left = '-9999px';
+  textarea.style.opacity = '0';
+  document.body.appendChild(textarea);
+  textarea.focus();
+  textarea.select();
+  let copied = false;
+  try {
+    copied = document.execCommand('copy');
+  } catch {
+    copied = false;
+  } finally {
+    textarea.remove();
+  }
+  return copied;
+}
+
 export const WilderlandInspector: React.FC<WilderlandInspectorProps> = ({
   world,
   activeTab,
@@ -48,13 +131,61 @@ export const WilderlandInspector: React.FC<WilderlandInspectorProps> = ({
 }) => {
   const [parserResults, setParserResults] = useState<ParserTestResult[] | null>(null);
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
+  const [mapCopyStatus, setMapCopyStatus] = useState<'idle' | 'copied' | 'error'>('idle');
+  const [mapExpanded, setMapExpanded] = useState<boolean>(false);
+  const mapCopyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (!mapExpanded) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setMapExpanded(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [mapExpanded]);
+
+  useEffect(() => {
+    return () => {
+      if (mapCopyTimerRef.current !== null) {
+        window.clearTimeout(mapCopyTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    setMapCopyStatus('idle');
+  }, [world.prng.initialSeed, world.db.sourceName]);
+
+  const handleCopyMapJson = async (e: React.MouseEvent<HTMLButtonElement>) => {
+    e.currentTarget.blur();
+    if (mapCopyTimerRef.current !== null) {
+      window.clearTimeout(mapCopyTimerRef.current);
+    }
+    const json = buildMapJson(world);
+    const ok = await copyTextToClipboard(json);
+    setMapCopyStatus(ok ? 'copied' : 'error');
+    mapCopyTimerRef.current = window.setTimeout(() => {
+      setMapCopyStatus('idle');
+      mapCopyTimerRef.current = null;
+    }, 2000);
+  };
+
+  const handleExportMapJson = (e: React.MouseEvent<HTMLButtonElement>) => {
+    e.currentTarget.blur();
+    downloadMapJson(world, buildMapJson(world));
+  };
+
+  const realRoomCount = useMemo(
+    () => world.locations.filter((l) => l.id > 0).length,
+    [world.locations]
+  );
 
   const npcs = useMemo(
     () => world.objects.filter((o) => o.id !== world.playerId && o.flags.isCharacter),
     [world.objects, world.playerId]
   );
-
-  const currentRoom = world.locationMap.get(world.currentRoomId);
 
   const displayedRun = useMemo(() => {
     if (botActive && currentRun) return currentRun;
@@ -94,7 +225,7 @@ export const WilderlandInspector: React.FC<WilderlandInspectorProps> = ({
         <div>
           <h2 className="text-sm font-semibold text-zinc-100">Wilderland Inspector</h2>
           <p className="text-xs text-zinc-400 mt-0.5 tabular-nums">
-            Seed {world.prng.initialSeed} · {world.db.locations.length} rooms · {world.db.objects.length} entities
+            Seed {world.prng.initialSeed} · {realRoomCount} rooms · {world.db.objects.length} entities
           </p>
         </div>
       </div>
@@ -173,55 +304,51 @@ export const WilderlandInspector: React.FC<WilderlandInspectorProps> = ({
 
         {activeTab === 'map' && (
           <div className="space-y-3">
-            <div>
-              <h3 className="text-xs font-semibold text-zinc-300">
-                Current Location #{world.currentRoomId}
-              </h3>
-              <p className="text-xs text-zinc-200 mt-1">
-                {currentRoom ? formatLocationName(currentRoom) : 'Unknown'}
-              </p>
-              <p className="text-xs text-zinc-400 mt-0.5">
-                Lighting: {isLocationLit(world, world.currentRoomId) ? 'Lit' : 'Dark'} · Moon-Letters:{' '}
-                {world.moonLettersActive
-                  ? world.moonLettersRevealed
-                    ? 'Revealed'
-                    : 'Hidden (25% route active)'
-                  : 'Standard map'}
-              </p>
+            <div className="flex items-center justify-between gap-2 border-b border-zinc-800 pb-2.5">
+              <div className="min-w-0">
+                <h3 className="text-xs font-semibold text-zinc-200">Interactive Wilderland Map</h3>
+                <p className="text-[11px] text-zinc-400 font-mono tabular-nums mt-0.5">
+                  {realRoomCount} rooms · Seed {world.prng.initialSeed}
+                </p>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={handleCopyMapJson}
+                  className={`px-2.5 py-1 text-[11px] font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    mapCopyStatus === 'copied'
+                      ? 'bg-emerald-700 border-emerald-600 text-white'
+                      : mapCopyStatus === 'error'
+                        ? 'bg-red-700 border-red-600 text-white'
+                        : 'bg-zinc-800 hover:bg-zinc-700 text-zinc-100 border-zinc-700'
+                  }`}
+                >
+                  {mapCopyStatus === 'copied'
+                    ? 'Copied JSON'
+                    : mapCopyStatus === 'error'
+                      ? 'Copy Failed'
+                      : 'Copy Map JSON'}
+                </button>
+                <button
+                  type="button"
+                  onClick={handleExportMapJson}
+                  className="px-2.5 py-1 text-[11px] font-medium bg-zinc-800 hover:bg-zinc-700 text-zinc-200 border border-zinc-700 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  Export
+                </button>
+              </div>
             </div>
 
-            <div className="border-t border-zinc-800 pt-3">
-              <h4 className="text-xs font-semibold text-zinc-300 mb-2">Exits from Room {world.currentRoomId}</h4>
-              {currentRoom && currentRoom.exits.length > 0 ? (
-                <div className="space-y-1.5">
-                  {currentRoom.exits.map((ex, i) => {
-                    const target = world.locationMap.get(ex.targetRoomId);
-                    const gate = ex.gateObjectId > 0 ? world.objectMap.get(ex.gateObjectId) : null;
-                    return (
-                      <div key={i} className="text-xs font-mono text-zinc-300 flex items-center justify-between gap-2">
-                        <span className="truncate">
-                          {directionCodeToWord(ex.direction)} → R{ex.targetRoomId}{' '}
-                          {target ? `(${formatLocationName(target).slice(0, 22)})` : ''}
-                        </span>
-                        <span className="text-zinc-500 shrink-0">
-                          {ex.hiddenByMoonLetters
-                            ? 'Moon-Hidden'
-                            : gate
-                              ? `${formatObjectName(gate)} (${gate.flags.openOrSit ? 'open' : 'closed'})`
-                              : 'Open'}
-                        </span>
-                      </div>
-                    );
-                  })}
-                </div>
-              ) : (
-                <p className="text-xs text-zinc-500">No exits recorded.</p>
-              )}
-            </div>
+            <InteractiveWorldMap
+              world={world}
+              botActive={botActive}
+              currentGoal={currentGoal}
+              onToggleExpand={() => setMapExpanded(true)}
+            />
 
-            <div className="border-t border-zinc-800 pt-3">
-              <h4 className="text-xs font-semibold text-zinc-300 mb-1.5">Visited Milestones</h4>
-              <p className="text-xs font-mono text-zinc-400">
+            <div className="border-t border-zinc-800 pt-2.5">
+              <h4 className="text-xs font-semibold text-zinc-300 mb-1">Visited Milestones</h4>
+              <p className="text-xs font-mono text-zinc-400 tabular-nums">
                 Rooms: {Array.from(world.visitedMilestones).sort((a, b) => a - b).join(', ')}
               </p>
             </div>
@@ -506,6 +633,61 @@ export const WilderlandInspector: React.FC<WilderlandInspectorProps> = ({
           </div>
         )}
       </div>
+
+      {mapExpanded && (
+        <div
+          className="fixed inset-0 z-50 bg-zinc-950/90 backdrop-blur-sm p-3 sm:p-6 flex items-center justify-center"
+          onClick={() => setMapExpanded(false)}
+        >
+          <div
+            className="w-full max-w-[1240px] max-h-[94vh] overflow-y-auto bg-zinc-900 border border-zinc-700 rounded-xl p-4 flex flex-col gap-3 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-2 border-b border-zinc-800 pb-2.5">
+              <div>
+                <h3 className="text-sm font-semibold text-zinc-100">Wilderland Graph Explorer</h3>
+                <p className="text-xs text-zinc-400 font-mono tabular-nums mt-0.5">
+                  Drag to pan · Scroll or pinch to zoom · Click any room to inspect · Seed {world.prng.initialSeed}
+                </p>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={handleCopyMapJson}
+                  className={`px-2.5 py-1 text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    mapCopyStatus === 'copied'
+                      ? 'bg-emerald-700 border-emerald-600 text-white'
+                      : mapCopyStatus === 'error'
+                        ? 'bg-red-700 border-red-600 text-white'
+                        : 'bg-zinc-800 hover:bg-zinc-700 text-zinc-100 border-zinc-700'
+                  }`}
+                >
+                  {mapCopyStatus === 'copied'
+                    ? 'Copied JSON'
+                    : mapCopyStatus === 'error'
+                      ? 'Copy Failed'
+                      : 'Copy Map JSON'}
+                </button>
+                <button
+                  type="button"
+                  onClick={handleExportMapJson}
+                  className="px-2.5 py-1 text-xs font-medium bg-zinc-800 hover:bg-zinc-700 text-zinc-200 border border-zinc-700 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  Export
+                </button>
+              </div>
+            </div>
+
+            <InteractiveWorldMap
+              world={world}
+              botActive={botActive}
+              currentGoal={currentGoal}
+              expanded
+              onToggleExpand={() => setMapExpanded(false)}
+            />
+          </div>
+        </div>
+      )}
     </aside>
   );
 };

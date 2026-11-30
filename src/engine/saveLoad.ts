@@ -14,6 +14,7 @@ export interface SerializedWorldSave {
   moonLettersActive: boolean;
   moonLettersRevealed: boolean;
   visitedMilestones: number[];
+  visitedRooms?: number[];
   gameOver: boolean;
   victory: boolean;
   lastObjectId: number | null;
@@ -38,6 +39,7 @@ export function serializeWorldState(state: WorldState): SerializedWorldSave {
     moonLettersActive: state.moonLettersActive,
     moonLettersRevealed: state.moonLettersRevealed,
     visitedMilestones: Array.from(state.visitedMilestones),
+    visitedRooms: Array.from(state.visitedRooms),
     gameOver: state.gameOver,
     victory: state.victory,
     lastObjectId: state.lastObjectId,
@@ -66,6 +68,11 @@ export function restoreWorldState(db: GameDatabase, save: SerializedWorldSave): 
   ws.moonLettersActive = save.moonLettersActive;
   ws.moonLettersRevealed = save.moonLettersRevealed;
   ws.visitedMilestones = new Set(save.visitedMilestones);
+  ws.visitedRooms = new Set(
+    save.visitedRooms && save.visitedRooms.length > 0
+      ? save.visitedRooms
+      : [1, save.currentRoomId, ...save.visitedMilestones]
+  );
   ws.gameOver = save.gameOver;
   ws.victory = save.victory;
   ws.lastObjectId = save.lastObjectId;
